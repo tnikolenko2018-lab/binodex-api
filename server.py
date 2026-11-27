@@ -127,24 +127,11 @@ def calc_indicators(closes):
 async def startup_event():
     asyncio.create_task(
         sio.connect(
-            "wss://api-coins.binodex.app/market/?EIO=4&transport=websocket",
+            "https://api-coins.binodex.app",
+            socketio_path="/market",
+            transports=["websocket"],
             namespaces=["/graphic"],
             headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"}
         )
     )
     asyncio.create_task(time_ping_loop())
-
-@app.get("/api/market")
-async def get_market(symbol: str = "AUD/USD-OTC"):
-    candles = candles_store.get(symbol, [])
-    closes = [c["close"] for c in candles]
-    indicators = calc_indicators(closes)
-    return {
-        "symbol": symbol,
-        "price": last_prices.get(symbol),
-        "candles": candles,
-        "indicators": indicators
-    }
-
-if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
