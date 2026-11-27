@@ -6,14 +6,15 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-# Храним свечи по таймфреймам: candles_store[tf_sec][symbol] = [...]
-candles_store = {60: {}, 120: {}, 180: {}}
+# Свечи по таймфреймам в секундах: 30 сек, 60 сек (1м), 120 сек (2м)
+candles_store = {30: {}, 60: {}, 120: {}}
 last_prices = {}
 
+# Соответствие ТФ (в сек) -> время экспирации (в мин)
 TF_TO_EXP = {
-    1: 3,   # 1m -> вход на 3 мин
-    2: 5,   # 2m -> вход на 5 мин
-    3: 10,  # 3m -> вход на 10 мин
+    30: 3,   # 30 сек -> вход на 3 мин
+    60: 5,   # 1 мин  -> вход на 5 мин
+    120: 5,  # 2 мин  -> вход на 5 мин
 }
 
 SUBSCRIPTIONS = [
@@ -80,7 +81,7 @@ async def on_graphic(data):
     ts_sec = int(data["timestamp"] / 1000)
     last_prices[symbol] = price
 
-    for tf_sec in (60, 120, 180):
+    for tf_sec in (30, 60, 120):
         update_tf_candle(tf_sec, symbol, price, ts_sec)
 
 async def socket_worker():
@@ -139,77 +140,116 @@ def calc_bb_width(closes_slice):
     var = sum((x - sma) ** 2 for x in closes_slice) / n
     return 4.0 * math.sqrt(var)
 
-def analyze_strategy(candles, tf_min: int):
-    exp_min = TF_TO_EXP.get(tf_min, 3)
-    if len(candles) < 28:
+def analyze_dual_strategy(candles, tf_sec: int, strategy: str):
+    exp_min = TF_TO_EXP.get(tf_sec, 3)
+    tf_label = "30С" if tf_sec == 30 else ("1М" if tf_sec == 60 else "2М")
+
+    if len(candles) < 26:
         return {
             "trend": "WAIT",
-            "stoch": 0.0,
-            "ema9": 0,
-            "ema21": 0,
-            "tf": tf_min,
+            "metric": 0.0,
+            "rsi": 50.0,
+            "stoch": 50.0,
+            "tf_sec": tf_sec,
             "exp": exp_min,
             "signal": "WAIT",
             "confidence": 0,
-            "reason": f"ТФ {tf_min}м: накопление свечей ({len(candles)}/28) для MACD и канала Боллинджера."
+            "reason": f"ТФ {tf_label}: накопление свечей ({len(candles)}/26). Для 30С это займёт ~13 минут."
         }
 
     closes = [c["close"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
     last_c = candles[-1]
     price = last_c["close"]
 
-    # 1. Пересечение EMA 9 / EMA 21 + глобальный тренд EMA 50
+    # Общие индикаторы: EMA, MACD, RSI(7), Stochastic(5)
     ema9_list = calc_ema_series(closes, 9)
     ema21_list = calc_ema_series(closes, 21)
-    ema50_list = calc_ema_series(closes, min(50, len(closes)))
+    ema9_now, ema21_now = ema9_list[-1], ema21_list[-1]
 
-    ema9_now, ema21_now, ema50_now = ema9_list[-1], ema21_list[-1], ema50_list[-1]
-    fresh_cross_up = (ema9_now > ema21_now) and any(ema9_list[-i] <= ema21_list[-i] for i in range(2, 5))
-    fresh_cross_down = (ema9_now < ema21_now) and any(ema9_list[-i] >= ema21_list[-i] for i in range(2, 5))
-
-    # 2. MACD (12, 26) пересекает нулевую линию
     ema12_list = calc_ema_series(closes, 12)
     ema26_list = calc_ema_series(closes, 26)
-    macd_now = ema12_list[-1] - ema26_list[-1]
-    macd_prev = ema12_list[-2] - ema26_list[-2]
-    macd_prev2 = ema12_list[-3] - ema26_list[-3]
+    macd_series = [ema12_list[i] - ema26_list[i] for i in range(len(closes))]
+    macd_now = macd_series[-1]
+    macd_prev = macd_series[-2]
 
-    macd_cross_up = (macd_now > 0) and (macd_prev <= 0 or macd_prev2 <= 0)
-    macd_cross_down = (macd_now < 0) and (macd_prev >= 0 or macd_prev2 >= 0)
+    # RSI (7)
+    gains, losses = [], []
+    for i in range(len(closes) - 7, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0))
+        losses.append(max(-diff, 0))
+    avg_gain = sum(gains) / 7
+    avg_loss = sum(losses) / 7
+    rs = avg_gain / avg_loss if avg_loss != 0 else 100
+    rsi = round(100 - (100 / (1 + rs)), 1)
 
-    # 3. Расширение канала Боллинджера (20)
-    bb_width_now = calc_bb_width(closes[-20:])
-    bb_width_prev = calc_bb_width(closes[-22:-2])
-    bb_expanding = bb_width_now > bb_width_prev * 1.03
-
-    # 4. Фильтр силы тела свечи (без длинных встречных фитилей)
-    full_range = last_c["high"] - last_c["low"]
-    body = abs(price - last_c["open"])
-    strong_body = (full_range > 0) and (body / full_range >= 0.55)
+    # Stochastic %K (5)
+    low5 = min(lows[-5:])
+    high5 = max(highs[-5:])
+    stoch = round(((price - low5) / (high5 - low5) * 100) if (high5 - low5) > 0 else 50.0, 1)
 
     trend_label = "UP" if ema9_now > ema21_now else ("DOWN" if ema9_now < ema21_now else "FLAT")
     signal = "NEUTRAL"
     confidence = 0
-    reason = f"ТФ {tf_min}м: ждём совпадения EMA(9/21) + MACD(0) + расширения Bollinger."
+    reason = ""
 
-    if (ema9_now > ema21_now) and (price > ema50_now) and (macd_now > 0) and (fresh_cross_up or macd_cross_up) and bb_expanding and strong_body and (price > last_c["open"]):
-        signal = "BUY"
-        exp_pct = round(((bb_width_now / bb_width_prev) - 1) * 100, 1) if bb_width_prev > 0 else 5.0
-        confidence = min(95, int(89 + min(exp_pct, 6)))
-        reason = f"ТФ {tf_min}м → Вход на {exp_min} мин ВВЕРХ: EMA9>EMA21, MACD>0, канал BB расширился (+{exp_pct}%), тело свечи сильное."
+    if strategy == "extremes":
+        # СТРАТЕГИЯ 2: RSI + MACD + Stochastic сходятся на ВЕРХАХ (PUT) или НИЗАХ (CALL)
+        # Для 30с и 1м -> вход 3 мин; для 2м -> вход 5 мин
+        ext_exp = 3 if tf_sec in (30, 60) else 5
 
-    elif (ema9_now < ema21_now) and (price < ema50_now) and (macd_now < 0) and (fresh_cross_down or macd_cross_down) and bb_expanding and strong_body and (price < last_c["open"]):
-        signal = "SELL"
-        exp_pct = round(((bb_width_now / bb_width_prev) - 1) * 100, 1) if bb_width_prev > 0 else 5.0
-        confidence = min(95, int(89 + min(exp_pct, 6)))
-        reason = f"ТФ {tf_min}м → Вход на {exp_min} мин ВНИЗ: EMA9<EMA21, MACD<0, канал BB расширился (+{exp_pct}%), тело свечи сильное."
+        # Схождение на верхах: RSI >= 70, Stochastic >= 78, MACD высоко выше нуля (и начинает загибаться или на пике)
+        macd_peak_high = (macd_now > 0) and (macd_now >= max(macd_series[-10:]) * 0.85)
+        macd_peak_low = (macd_now < 0) and (macd_now <= min(macd_series[-10:]) * 0.85)
+
+        if (rsi >= 70) and (stoch >= 78) and macd_peak_high:
+            signal = "SELL"
+            exp_min = ext_exp
+            confidence = min(95, int(87 + (rsi - 70) * 0.4))
+            reason = f"ВЕРХИ ТФ {tf_label} → Вход {exp_min} мин ВНИЗ (PUT): RSI({rsi}), Stoch({stoch}%) и MACD сошлись в верхней зоне перекупленности."
+
+        elif (rsi <= 30) and (stoch <= 22) and macd_peak_low:
+            signal = "BUY"
+            exp_min = ext_exp
+            confidence = min(95, int(87 + (30 - rsi) * 0.4))
+            reason = f"НИЗЫ ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ (CALL): RSI({rsi}), Stoch({stoch}%) и MACD сошлись в нижней зоне перепроданности."
+        else:
+            exp_min = ext_exp
+            reason = f"ТФ {tf_label}: ждём схождения RSI ({rsi}), Stoch ({stoch}%) и MACD на верхах или низах."
+
+    else:
+        # СТРАТЕГИЯ 1: Пересечение EMA(9/21) + MACD(0) + Расширение Bollinger Bands
+        fresh_cross_up = (ema9_now > ema21_now) and any(ema9_list[-i] <= ema21_list[-i] for i in range(2, 5))
+        fresh_cross_down = (ema9_now < ema21_now) and any(ema9_list[-i] >= ema21_list[-i] for i in range(2, 5))
+        macd_cross_up = (macd_now > 0) and (macd_prev <= 0 or macd_series[-3] <= 0)
+        macd_cross_down = (macd_now < 0) and (macd_prev >= 0 or macd_series[-3] >= 0)
+
+        bb_w_now = calc_bb_width(closes[-20:])
+        bb_w_prev = calc_bb_width(closes[-22:-2])
+        bb_expanding = bb_w_now > bb_w_prev * 1.03
+
+        if (ema9_now > ema21_now) and (macd_now > 0) and (fresh_cross_up or macd_cross_up) and bb_expanding and (price > last_c["open"]):
+            signal = "BUY"
+            exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
+            confidence = min(95, int(88 + min(exp_pct, 7)))
+            reason = f"ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ: EMA9>EMA21, MACD>0 и канал BB расширился (+{exp_pct}%)."
+
+        elif (ema9_now < ema21_now) and (macd_now < 0) and (fresh_cross_down or macd_cross_down) and bb_expanding and (price < last_c["open"]):
+            signal = "SELL"
+            exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
+            confidence = min(95, int(88 + min(exp_pct, 7)))
+            reason = f"ТФ {tf_label} → Вход {exp_min} мин ВНИЗ: EMA9<EMA21, MACD<0 и канал BB расширился (+{exp_pct}%)."
+        else:
+            reason = f"ТФ {tf_label}: ждём пересечения EMA(9/21) + MACD(0) + расширения канала Боллинджера."
 
     return {
         "trend": trend_label,
-        "stoch": round(macd_now * 100000, 2),
-        "ema9": round(ema9_now, 5),
-        "ema21": round(ema21_now, 5),
-        "tf": tf_min,
+        "metric": round(macd_now * 100000, 2),
+        "rsi": rsi,
+        "stoch": stoch,
+        "tf_sec": tf_sec,
         "exp": exp_min,
         "signal": signal,
         "confidence": confidence,
@@ -222,23 +262,21 @@ async def root():
         "status": "online",
         "connected": sio.connected,
         "symbols": list(last_prices.keys()),
-        "candles_1m": {k: len(v) for k, v in candles_store[60].items()}
+        "candles_30s": {k: len(v) for k, v in candles_store[30].items()}
     }
 
 @app.get("/api/scan")
-async def scan_best(tf: int = 1):
-    tf_min = tf if tf in (1, 2, 3) else 1
-    tf_sec = tf_min * 60
+async def scan_best(tf: int = 30, strategy: str = "trend"):
+    tf_sec = tf if tf in (30, 60, 120) else 30
     opportunities = []
     for sym, candles in candles_store[tf_sec].items():
-        res = analyze_strategy(candles, tf_min)
+        res = analyze_dual_strategy(candles, tf_sec, strategy)
         if res["signal"] in ("BUY", "SELL"):
             opportunities.append({
                 "symbol": sym,
                 "price": last_prices.get(sym),
                 "signal": res["signal"],
                 "confidence": res["confidence"],
-                "tf": tf_min,
                 "exp": res["exp"],
                 "reason": res["reason"]
             })
@@ -246,14 +284,13 @@ async def scan_best(tf: int = 1):
     return {"signals": opportunities}
 
 @app.get("/api/market")
-async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 1):
-    tf_min = tf if tf in (1, 2, 3) else 1
-    tf_sec = tf_min * 60
+async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 30, strategy: str = "trend"):
+    tf_sec = tf if tf in (30, 60, 120) else 30
     candles = candles_store[tf_sec].get(symbol, [])
-    indicators = analyze_strategy(candles, tf_min)
+    indicators = analyze_dual_strategy(candles, tf_sec, strategy)
     return {
         "symbol": symbol,
-        "tf": tf_min,
+        "tf": tf_sec,
         "exp": indicators["exp"],
         "price": last_prices.get(symbol),
         "candles": candles,
