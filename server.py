@@ -1,12 +1,20 @@
 import asyncio
+import math
 from contextlib import asynccontextmanager
 import socketio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-candles_store = {}
+# Храним свечи по таймфреймам: candles_store[tf_sec][symbol] = [...]
+candles_store = {60: {}, 120: {}, 180: {}}
 last_prices = {}
+
+TF_TO_EXP = {
+    1: 3,   # 1m -> вход на 3 мин
+    2: 5,   # 2m -> вход на 5 мин
+    3: 10,  # 3m -> вход на 10 мин
+}
 
 SUBSCRIPTIONS = [
     {"symbol": "EUR/USD", "otc": False, "interval": "1m"},
@@ -29,7 +37,6 @@ sio = socketio.AsyncClient(reconnection=True, reconnection_delay=3)
 
 @sio.event(namespace="/graphic")
 async def connect():
-    print("[Binodex] Подключено к /graphic")
     for sub in SUBSCRIPTIONS:
         payload = {
             "method": "SUBSCRIBE",
@@ -40,25 +47,16 @@ async def connect():
         await sio.emit("graphic", payload, namespace="/graphic")
         await asyncio.sleep(0.08)
 
-@sio.on("graphic", namespace="/graphic")
-async def on_graphic(data):
-    if not isinstance(data, dict) or "price" not in data:
-        return
+def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
+    bucket_ts = (ts_sec // tf_sec) * tf_sec
+    store = candles_store[tf_sec]
+    if symbol not in store:
+        store[symbol] = []
 
-    symbol = data["symbol"]
-    price = float(data["price"])
-    ts_sec = int(data["timestamp"] / 1000)
-    minute_ts = (ts_sec // 60) * 60
-
-    last_prices[symbol] = price
-
-    if symbol not in candles_store:
-        candles_store[symbol] = []
-
-    candles = candles_store[symbol]
-    if not candles or candles[-1]["time"] < minute_ts:
+    candles = store[symbol]
+    if not candles or candles[-1]["time"] < bucket_ts:
         candles.append({
-            "time": minute_ts,
+            "time": bucket_ts,
             "open": price,
             "high": price,
             "low": price,
@@ -72,6 +70,19 @@ async def on_graphic(data):
         c["low"] = min(c["low"], price)
         c["close"] = price
 
+@sio.on("graphic", namespace="/graphic")
+async def on_graphic(data):
+    if not isinstance(data, dict) or "price" not in data:
+        return
+
+    symbol = data["symbol"]
+    price = float(data["price"])
+    ts_sec = int(data["timestamp"] / 1000)
+    last_prices[symbol] = price
+
+    for tf_sec in (60, 120, 180):
+        update_tf_candle(tf_sec, symbol, price, ts_sec)
+
 async def socket_worker():
     while True:
         if not sio.connected:
@@ -83,8 +94,8 @@ async def socket_worker():
                     namespaces=["/graphic"],
                     headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"}
                 )
-            except Exception as e:
-                print(f"[Binodex] Повтор через 5 сек: {e}")
+            except Exception:
+                pass
         await asyncio.sleep(5)
 
 async def time_ping_loop():
@@ -115,86 +126,91 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def calc_ema(values, period):
+def calc_ema_series(values, period):
     k = 2 / (period + 1)
-    ema = values[0]
+    series = [values[0]]
     for v in values[1:]:
-        ema = v * k + ema * (1 - k)
-    return ema
+        series.append(v * k + series[-1] * (1 - k))
+    return series
 
-def analyze_trend_pullback(candles):
-    """
-    Стратегия: 3 EMA (9, 21, 50) + Stochastic (5, 3) на откате по тренду
-    """
-    if len(candles) < 25:
+def calc_bb_width(closes_slice):
+    n = len(closes_slice)
+    sma = sum(closes_slice) / n
+    var = sum((x - sma) ** 2 for x in closes_slice) / n
+    return 4.0 * math.sqrt(var)
+
+def analyze_strategy(candles, tf_min: int):
+    exp_min = TF_TO_EXP.get(tf_min, 3)
+    if len(candles) < 28:
         return {
             "trend": "WAIT",
-            "stoch": 50.0,
+            "stoch": 0.0,
             "ema9": 0,
             "ema21": 0,
+            "tf": tf_min,
+            "exp": exp_min,
             "signal": "WAIT",
             "confidence": 0,
-            "reason": f"Накопление базы ({len(candles)}/25 свечей). Не входить до завершения сбора."
+            "reason": f"ТФ {tf_min}м: накопление свечей ({len(candles)}/28) для MACD и канала Боллинджера."
         }
 
     closes = [c["close"] for c in candles]
-    highs = [c["high"] for c in candles]
-    lows = [c["low"] for c in candles]
-
     last_c = candles[-1]
-    prev_c = candles[-2]
     price = last_c["close"]
 
-    ema9 = calc_ema(closes[-30:], 9)
-    ema21 = calc_ema(closes[-45:], 21)
-    ema50 = calc_ema(closes[-60:], min(50, len(closes)))
+    # 1. Пересечение EMA 9 / EMA 21 + глобальный тренд EMA 50
+    ema9_list = calc_ema_series(closes, 9)
+    ema21_list = calc_ema_series(closes, 21)
+    ema50_list = calc_ema_series(closes, min(50, len(closes)))
 
-    # Stochastic %K (период 5)
-    low5 = min(lows[-5:])
-    high5 = max(highs[-5:])
-    stoch_k = ((price - low5) / (high5 - low5) * 100) if (high5 - low5) > 0 else 50.0
+    ema9_now, ema21_now, ema50_now = ema9_list[-1], ema21_list[-1], ema50_list[-1]
+    fresh_cross_up = (ema9_now > ema21_now) and any(ema9_list[-i] <= ema21_list[-i] for i in range(2, 5))
+    fresh_cross_down = (ema9_now < ema21_now) and any(ema9_list[-i] >= ema21_list[-i] for i in range(2, 5))
 
-    # Предыдущий Stochastic %K
-    prev_low5 = min(lows[-6:-1])
-    prev_high5 = max(highs[-6:-1])
-    prev_stoch = ((prev_c["close"] - prev_low5) / (prev_high5 - prev_low5) * 100) if (prev_high5 - prev_low5) > 0 else 50.0
+    # 2. MACD (12, 26) пересекает нулевую линию
+    ema12_list = calc_ema_series(closes, 12)
+    ema26_list = calc_ema_series(closes, 26)
+    macd_now = ema12_list[-1] - ema26_list[-1]
+    macd_prev = ema12_list[-2] - ema26_list[-2]
+    macd_prev2 = ema12_list[-3] - ema26_list[-3]
 
-    # Проверка веера EMA (строгий тренд)
-    uptrend = (ema9 > ema21 > ema50) and (ema9 - ema21 > 0)
-    downtrend = (ema9 < ema21 < ema50) and (ema21 - ema9 > 0)
+    macd_cross_up = (macd_now > 0) and (macd_prev <= 0 or macd_prev2 <= 0)
+    macd_cross_down = (macd_now < 0) and (macd_prev >= 0 or macd_prev2 >= 0)
 
-    trend_label = "UP" if uptrend else ("DOWN" if downtrend else "FLAT")
+    # 3. Расширение канала Боллинджера (20)
+    bb_width_now = calc_bb_width(closes[-20:])
+    bb_width_prev = calc_bb_width(closes[-22:-2])
+    bb_expanding = bb_width_now > bb_width_prev * 1.03
+
+    # 4. Фильтр силы тела свечи (без длинных встречных фитилей)
+    full_range = last_c["high"] - last_c["low"]
+    body = abs(price - last_c["open"])
+    strong_body = (full_range > 0) and (body / full_range >= 0.55)
+
+    trend_label = "UP" if ema9_now > ema21_now else ("DOWN" if ema9_now < ema21_now else "FLAT")
     signal = "NEUTRAL"
     confidence = 0
-    reason = "Рынок во флэте или без отката к EMA. Пропускаем во избежание минуса."
+    reason = f"ТФ {tf_min}м: ждём совпадения EMA(9/21) + MACD(0) + расширения Bollinger."
 
-    # 1. ВХОД ВВЕРХ (CALL): строгий восходящий веер EMA + откат к EMA9/21 + выход Stochastic снизу вверх + зелёная свеча
-    if uptrend:
-        pulled_back = (last_c["low"] <= ema9 * 1.0002) or (prev_c["low"] <= ema21 * 1.0002)
-        stoch_turn_up = (prev_stoch <= 30) and (stoch_k > prev_stoch)
-        bullish_candle = price > last_c["open"]
+    if (ema9_now > ema21_now) and (price > ema50_now) and (macd_now > 0) and (fresh_cross_up or macd_cross_up) and bb_expanding and strong_body and (price > last_c["open"]):
+        signal = "BUY"
+        exp_pct = round(((bb_width_now / bb_width_prev) - 1) * 100, 1) if bb_width_prev > 0 else 5.0
+        confidence = min(95, int(89 + min(exp_pct, 6)))
+        reason = f"ТФ {tf_min}м → Вход на {exp_min} мин ВВЕРХ: EMA9>EMA21, MACD>0, канал BB расширился (+{exp_pct}%), тело свечи сильное."
 
-        if pulled_back and stoch_turn_up and bullish_candle:
-            signal = "BUY"
-            confidence = min(94, int(86 + (30 - prev_stoch) * 0.25))
-            reason = f"Трендовый отбой ВВЕРХ: веер EMA(9>21>50), откат к скользящей и разворот Stochastic ({round(prev_stoch)}→{round(stoch_k)}%)."
-
-    # 2. ВХОД ВНИЗ (PUT): строгий нисходящий веер EMA + откат вверх к EMA9/21 + разворот Stochastic сверху вниз + красная свеча
-    elif downtrend:
-        pulled_back = (last_c["high"] >= ema9 * 0.9998) or (prev_c["high"] >= ema21 * 0.9998)
-        stoch_turn_down = (prev_stoch >= 70) and (stoch_k < prev_stoch)
-        bearish_candle = price < last_c["open"]
-
-        if pulled_back and stoch_turn_down and bearish_candle:
-            signal = "SELL"
-            confidence = min(94, int(86 + (prev_stoch - 70) * 0.25))
-            reason = f"Трендовый отбой ВНИЗ: веер EMA(9<21<50), ретест скользящей и разворот Stochastic ({round(prev_stoch)}→{round(stoch_k)}%)."
+    elif (ema9_now < ema21_now) and (price < ema50_now) and (macd_now < 0) and (fresh_cross_down or macd_cross_down) and bb_expanding and strong_body and (price < last_c["open"]):
+        signal = "SELL"
+        exp_pct = round(((bb_width_now / bb_width_prev) - 1) * 100, 1) if bb_width_prev > 0 else 5.0
+        confidence = min(95, int(89 + min(exp_pct, 6)))
+        reason = f"ТФ {tf_min}м → Вход на {exp_min} мин ВНИЗ: EMA9<EMA21, MACD<0, канал BB расширился (+{exp_pct}%), тело свечи сильное."
 
     return {
         "trend": trend_label,
-        "stoch": round(stoch_k, 1),
-        "ema9": round(ema9, 5),
-        "ema21": round(ema21, 5),
+        "stoch": round(macd_now * 100000, 2),
+        "ema9": round(ema9_now, 5),
+        "ema21": round(ema21_now, 5),
+        "tf": tf_min,
+        "exp": exp_min,
         "signal": signal,
         "confidence": confidence,
         "reason": reason
@@ -206,32 +222,39 @@ async def root():
         "status": "online",
         "connected": sio.connected,
         "symbols": list(last_prices.keys()),
-        "candles_ready": {k: len(v) for k, v in candles_store.items()}
+        "candles_1m": {k: len(v) for k, v in candles_store[60].items()}
     }
 
 @app.get("/api/scan")
-async def scan_best():
+async def scan_best(tf: int = 1):
+    tf_min = tf if tf in (1, 2, 3) else 1
+    tf_sec = tf_min * 60
     opportunities = []
-    for sym, candles in candles_store.items():
-        res = analyze_trend_pullback(candles)
+    for sym, candles in candles_store[tf_sec].items():
+        res = analyze_strategy(candles, tf_min)
         if res["signal"] in ("BUY", "SELL"):
             opportunities.append({
                 "symbol": sym,
                 "price": last_prices.get(sym),
                 "signal": res["signal"],
                 "confidence": res["confidence"],
-                "stoch": res["stoch"],
+                "tf": tf_min,
+                "exp": res["exp"],
                 "reason": res["reason"]
             })
     opportunities.sort(key=lambda x: x["confidence"], reverse=True)
     return {"signals": opportunities}
 
 @app.get("/api/market")
-async def get_market(symbol: str = "EUR/USD-OTC"):
-    candles = candles_store.get(symbol, [])
-    indicators = analyze_trend_pullback(candles)
+async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 1):
+    tf_min = tf if tf in (1, 2, 3) else 1
+    tf_sec = tf_min * 60
+    candles = candles_store[tf_sec].get(symbol, [])
+    indicators = analyze_strategy(candles, tf_min)
     return {
         "symbol": symbol,
+        "tf": tf_min,
+        "exp": indicators["exp"],
         "price": last_prices.get(symbol),
         "candles": candles,
         "indicators": indicators
