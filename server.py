@@ -8,15 +8,28 @@ import uvicorn
 candles_store = {}
 last_prices = {}
 
-SYMBOLS = ["AUD/USD-OTC", "BTC-OTC", "EUR/GBP", "EUR/USD-OTC", "GBP/JPY-OTC"]
+SUBSCRIPTIONS = [
+    {"symbol": "AUD/USD", "otc": True, "interval": "1m"},
+    {"symbol": "EUR/USD", "otc": True, "interval": "1m"},
+    {"symbol": "GBP/JPY", "otc": True, "interval": "1m"},
+    {"symbol": "BTC", "otc": True, "interval": "1m"},
+    {"symbol": "EUR/GBP", "otc": False, "interval": "1m"},
+]
 
 sio = socketio.AsyncClient(reconnection=True, reconnection_delay=3)
 
 @sio.event(namespace="/graphic")
 async def connect():
     print("[Binodex] Успешно подключено к /graphic")
-    for sym in SYMBOLS:
-        await sio.emit("graphic", {"method": "SUBSCRIBE", "symbol": sym}, namespace="/graphic")
+    for sub in SUBSCRIPTIONS:
+        payload = {
+            "method": "SUBSCRIBE",
+            "symbol": sub["symbol"],
+            "interval": sub["interval"],
+            "otc": sub["otc"]
+        }
+        await sio.emit("graphic", payload, namespace="/graphic")
+        await asyncio.sleep(0.1)
 
 @sio.event(namespace="/graphic")
 async def connect_error(data):
