@@ -1,34 +1,26 @@
 import asyncio
-import time
+from contextlib import asynccontextmanager
 import socketio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-app = FastAPI()
-
-# Разрешаем запросы из твоего GitHub Pages / Telegram Mini App
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# Хранилище живых тиков и собранных минутных свечей
 candles_store = {}
 last_prices = {}
 
-# Поддерживаемые пары Binodex (включая OTC)
 SYMBOLS = ["AUD/USD-OTC", "BTC-OTC", "EUR/GBP", "EUR/USD-OTC", "GBP/JPY-OTC"]
 
-sio = socketio.AsyncClient(reconnection=True, reconnection_delay=2)
+sio = socketio.AsyncClient(reconnection=True, reconnection_delay=3)
 
 @sio.event(namespace="/graphic")
 async def connect():
-    print("[Binodex] Подключено к /graphic")
+    print("[Binodex] Успешно подключено к /graphic")
     for sym in SYMBOLS:
         await sio.emit("graphic", {"method": "SUBSCRIBE", "symbol": sym}, namespace="/graphic")
+
+@sio.event(namespace="/graphic")
+async def connect_error(data):
+    print(f"[Binodex] Ошибка подключения: {data}")
 
 @sio.on("graphic", namespace="/graphic")
 async def on_graphic(data):
@@ -62,6 +54,21 @@ async def on_graphic(data):
         c["low"] = min(c["low"], price)
         c["close"] = price
 
+async def socket_worker():
+    while True:
+        if not sio.connected:
+            try:
+                await sio.connect(
+                    "https://api-coins.binodex.app",
+                    socketio_path="market",
+                    transports=["websocket"],
+                    namespaces=["/graphic"],
+                    headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"}
+                )
+            except Exception as e:
+                print(f"[Binodex] Повтор подключения через 5 сек: {e}")
+        await asyncio.sleep(5)
+
 async def time_ping_loop():
     while True:
         await asyncio.sleep(15)
@@ -71,11 +78,29 @@ async def time_ping_loop():
             except Exception:
                 pass
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    t1 = asyncio.create_task(socket_worker())
+    t2 = asyncio.create_task(time_ping_loop())
+    yield
+    t1.cancel()
+    t2.cancel()
+    if sio.connected:
+        await sio.disconnect()
+
+app = FastAPI(lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 def calc_indicators(closes):
     if len(closes) < 15:
         return {"rsi": 50.0, "ema": closes[-1] if closes else 0, "macd": 0.0, "signal": "WAIT"}
 
-    # RSI (14)
     gains, losses = [], []
     for i in range(1, len(closes)):
         diff = closes[i] - closes[i - 1]
@@ -87,13 +112,11 @@ def calc_indicators(closes):
     rs = avg_gain / avg_loss if avg_loss != 0 else 100
     rsi = round(100 - (100 / (1 + rs)), 2)
 
-    # EMA (20)
     k = 2 / (20 + 1)
     ema = closes[0]
     for p in closes[1:]:
         ema = p * k + ema * (1 - k)
 
-    # MACD (12, 26)
     def get_ema(data, period):
         mult = 2 / (period + 1)
         val = data[0]
@@ -103,7 +126,6 @@ def calc_indicators(closes):
 
     macd_val = get_ema(closes, 12) - get_ema(closes, 26)
 
-    # Логика сигнала
     last_close = closes[-1]
     if rsi < 32 and last_close > ema:
         sig = "BUY"
@@ -123,15 +145,21 @@ def calc_indicators(closes):
         "signal": sig
     }
 
-@app.on_event("startup")
-async def startup_event():
-    asyncio.create_task(
-        sio.connect(
-            "https://api-coins.binodex.app",
-            socketio_path="/market",
-            transports=["websocket"],
-            namespaces=["/graphic"],
-            headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"}
-        )
-    )
-    asyncio.create_task(time_ping_loop())
+@app.get("/")
+async def root():
+    return {"status": "online", "connected": sio.connected, "symbols": list(last_prices.keys())}
+
+@app.get("/api/market")
+async def get_market(symbol: str = "AUD/USD-OTC"):
+    candles = candles_store.get(symbol, [])
+    closes = [c["close"] for c in candles]
+    indicators = calc_indicators(closes)
+    return {
+        "symbol": symbol,
+        "price": last_prices.get(symbol),
+        "candles": candles,
+        "indicators": indicators
+    }
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)
