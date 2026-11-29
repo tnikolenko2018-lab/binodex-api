@@ -160,7 +160,6 @@ TF_TO_EXP = {
 }
 
 SUBSCRIPTIONS = [
-    # Обычные валютные пары (otc=False)
     {"symbol": "EUR/CAD", "otc": False, "interval": "1m"},
     {"symbol": "GBP/CAD", "otc": False, "interval": "1m"},
     {"symbol": "NZD/USD", "otc": False, "interval": "1m"},
@@ -176,7 +175,6 @@ SUBSCRIPTIONS = [
     {"symbol": "GBP/CHF", "otc": False, "interval": "1m"},
     {"symbol": "CHF/JPY", "otc": False, "interval": "1m"},
     {"symbol": "USD/CHF", "otc": False, "interval": "1m"},
-    # OTC-пары (otc=True)
     {"symbol": "EUR/USD", "otc": True, "interval": "1m"},
     {"symbol": "GBP/USD", "otc": True, "interval": "1m"},
     {"symbol": "AUD/USD", "otc": True, "interval": "1m"},
