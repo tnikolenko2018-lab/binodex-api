@@ -3,6 +3,7 @@ import math
 import os
 import secrets
 import string
+import threading
 from contextlib import asynccontextmanager
 import httpx
 import socketio
@@ -10,16 +11,12 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=12"
-# Укажи свой числовой Telegram ID для генерации кодов через /newcode
-ADMIN_IDS = {0}
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbMt0")
+MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=13"
+ADMIN_IDS = {6165460388}
 
-# Хранилище одноразовых кодов и активированных пользователей
-# В памяти сервера: unused_codes = set(), activated_users = set(), pending_code_users = set()
 unused_codes = set()
 activated_users = set()
-pending_code_users = set()
 
 candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
 last_prices = {}
@@ -49,6 +46,9 @@ SUBSCRIPTIONS = [
 ]
 
 sio = socketio.AsyncClient(reconnection=True, reconnection_delay=3)
+_bg_started = False
+_bg_lock = threading.Lock()
+
 
 @sio.event(namespace="/graphic")
 async def connect():
@@ -61,6 +61,7 @@ async def connect():
         }
         await sio.emit("graphic", payload, namespace="/graphic")
         await asyncio.sleep(0.08)
+
 
 def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
     bucket_ts = (ts_sec // tf_sec) * tf_sec
@@ -85,6 +86,7 @@ def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
         c["low"] = min(c["low"], price)
         c["close"] = price
 
+
 @sio.on("graphic", namespace="/graphic")
 async def on_graphic(data):
     if not isinstance(data, dict) or "price" not in data:
@@ -98,7 +100,8 @@ async def on_graphic(data):
     for tf_sec in (30, 60, 120, 300):
         update_tf_candle(tf_sec, symbol, price, ts_sec)
 
-async def socket_worker():
+
+async def _socket_loop():
     while True:
         if not sio.connected:
             try:
@@ -113,7 +116,8 @@ async def socket_worker():
                 pass
         await asyncio.sleep(5)
 
-async def time_ping_loop():
+
+async def _ping_loop():
     while True:
         await asyncio.sleep(15)
         if sio.connected:
@@ -122,15 +126,32 @@ async def time_ping_loop():
             except Exception:
                 pass
 
+
+async def _background_runner():
+    await asyncio.gather(_socket_loop(), _ping_loop())
+
+
+def ensure_background_worker():
+    global _bg_started
+    with _bg_lock:
+        if _bg_started:
+            return
+        _bg_started = True
+
+        def _thread_target():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            loop.run_until_complete(_background_runner())
+
+        t = threading.Thread(target=_thread_target, daemon=True)
+        t.start()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    t1 = asyncio.create_task(socket_worker())
-    t2 = asyncio.create_task(time_ping_loop())
+    ensure_background_worker()
     yield
-    t1.cancel()
-    t2.cancel()
-    if sio.connected:
-        await sio.disconnect()
+
 
 app = FastAPI(lifespan=lifespan)
 
@@ -141,11 +162,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 def generate_one_time_code() -> str:
     alphabet = string.ascii_uppercase + string.digits
     part1 = "".join(secrets.choice(alphabet) for _ in range(4))
     part2 = "".join(secrets.choice(alphabet) for _ in range(4))
     return f"{part1}-{part2}"
+
 
 async def send_tg_message(chat_id: int, text: str, reply_markup: dict | None = None):
     if not BOT_TOKEN:
@@ -156,9 +179,56 @@ async def send_tg_message(chat_id: int, text: str, reply_markup: dict | None = N
     async with httpx.AsyncClient(timeout=10) as client:
         await client.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
 
+
+async def issue_new_code(chat_id: int):
+    code = generate_one_time_code()
+    unused_codes.add(code)
+    await send_tg_message(
+        chat_id,
+        f"🔑 Одноразовый код (на 1 человека):\n<code>{code}</code>\n\nСвободных кодов: <b>{len(unused_codes)}</b>",
+        {"inline_keyboard": [[{"text": "🔑 Выдать ещё код", "callback_data": "gen_code"}]]}
+    )
+
+
 @app.post("/webhook/telegram")
 async def telegram_webhook(request: Request):
+    ensure_background_worker()
     data = await request.json()
+
+    cb = data.get("callback_query") or {}
+    if cb:
+        cb_id = cb.get("id")
+        cb_data = cb.get("data") or ""
+        user_id = (cb.get("from") or {}).get("id")
+        chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+
+        if cb_id and BOT_TOKEN:
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery",
+                    json={"callback_query_id": cb_id}
+                )
+
+        if chat_id and user_id:
+            if cb_data == "gen_code":
+                if user_id in ADMIN_IDS:
+                    await issue_new_code(chat_id)
+                else:
+                    await send_tg_message(chat_id, f"⛔ Кнопка только для админа. Ваш ID: <code>{user_id}</code>")
+            elif cb_data == "enter_code":
+                if user_id in activated_users or user_id in ADMIN_IDS:
+                    await send_tg_message(
+                        chat_id,
+                        "✅ <b>Доступ уже открыт!</b>",
+                        {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
+                    )
+                else:
+                    await send_tg_message(
+                        chat_id,
+                        "🔑 <b>Напиши одноразовый код в чат следующим сообщением</b> (например, <code>A9K4-72M1</code>):"
+                    )
+        return {"ok": True}
+
     msg = data.get("message") or {}
     user_id = (msg.get("from") or {}).get("id")
     chat_id = (msg.get("chat") or {}).get("id")
@@ -167,58 +237,65 @@ async def telegram_webhook(request: Request):
     if not chat_id or not user_id:
         return {"ok": True}
 
-    # Команда для тебя (админа): создать новый одноразовый код
     if text.startswith("/newcode"):
         if user_id in ADMIN_IDS:
-            code = generate_one_time_code()
-            unused_codes.add(code)
-            await send_tg_message(
-                chat_id,
-                f"🔑 Создан одноразовый код (на 1 человека):\n<code>{code}</code>\n\nСвободных кодов в базе: <b>{len(unused_codes)}</b>"
-            )
+            await issue_new_code(chat_id)
         else:
-            await send_tg_message(chat_id, "⛔ Эта команда доступна только администратору.")
+            await send_tg_message(chat_id, f"⛔ Команда только для админа. Ваш ID: <code>{user_id}</code>")
         return {"ok": True}
 
     if text.startswith("/start"):
-        if user_id in activated_users or user_id in ADMIN_IDS:
+        if user_id in ADMIN_IDS:
             await send_tg_message(
                 chat_id,
-                "👋 <b>С возвращением в AURELIA AI!</b>\nДоступ подтверждён. Нажми кнопку ниже, чтобы открыть терминал:",
+                "👑 <b>Панель администратора AURELIA AI</b>\nНажми <b>«🔑 Выдать код»</b> для генерации одноразового ключа на 1 человека:",
+                {
+                    "inline_keyboard": [
+                        [{"text": "🔑 Выдать код", "callback_data": "gen_code"}],
+                        [{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]
+                    ]
+                }
+            )
+        elif user_id in activated_users:
+            await send_tg_message(
+                chat_id,
+                "👋 <b>Доступ к AURELIA AI подтверждён!</b>",
                 {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
             )
         else:
-            pending_code_users.add(user_id)
             await send_tg_message(
                 chat_id,
-                "👋 <b>Добро пожаловать в AURELIA AI!</b>\n\nТерминал доступен только участникам торговли по одноразовому коду.\n<b>Введите код доступа</b>, который выдал администратор:"
+                "👋 <b>Добро пожаловать в AURELIA AI!</b>\n\nДоступ только по одноразовому коду. Нажми <b>«🔑 Ввести код»</b> или отправь код сообщением:",
+                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]}
             )
         return {"ok": True}
 
-    # Если пользователь не активирован — проверяем введённый текст как одноразовый код
     if user_id not in activated_users and user_id not in ADMIN_IDS:
         code_candidate = text.upper()
         if code_candidate in unused_codes:
             unused_codes.remove(code_candidate)
             activated_users.add(user_id)
-            pending_code_users.discard(user_id)
             await send_tg_message(
                 chat_id,
-                "✅ <b>Код принят!</b> Доступ открыт для твоего аккаунта.\nНажми кнопку ниже, чтобы запустить терминал:",
+                "✅ <b>Код принят!</b> Доступ открыт для вашего аккаунта.",
                 {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
             )
         else:
             await send_tg_message(
                 chat_id,
-                "❌ <b>Неверный или уже использованный код.</b>\nЗапроси новый одноразовый код у администратора и отправь его сюда."
+                "❌ <b>Неверный или уже использованный код.</b>\nЗапросите новый код у администратора и отправьте его сюда.",
+                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]}
             )
 
     return {"ok": True}
 
+
 @app.get("/api/check-access")
 async def check_access(user_id: int = 0):
+    ensure_background_worker()
     allowed = (user_id in activated_users) or (user_id in ADMIN_IDS)
     return {"allowed": allowed}
+
 
 def calc_ema_series(values, period):
     k = 2 / (period + 1)
@@ -227,11 +304,13 @@ def calc_ema_series(values, period):
         series.append(v * k + series[-1] * (1 - k))
     return series
 
+
 def calc_bb_width(closes_slice):
     n = len(closes_slice)
     sma = sum(closes_slice) / n
     var = sum((x - sma) ** 2 for x in closes_slice) / n
     return 4.0 * math.sqrt(var)
+
 
 def calc_adx_series(highs, lows, closes, period=14):
     n = len(closes)
@@ -270,8 +349,10 @@ def calc_adx_series(highs, lows, closes, period=14):
     pad_len = n - len(adx_vals)
     return [adx_vals[0]] * pad_len + adx_vals
 
+
 def get_tf_label(tf_sec: int) -> str:
     return {30: "30С", 60: "1М", 120: "2М", 300: "5М"}.get(tf_sec, "30С")
+
 
 def analyze_smart_money(candles, tf_sec: int, tf_label: str):
     exp_min = TF_TO_EXP.get(tf_sec, 2)
@@ -344,6 +425,7 @@ def analyze_smart_money(candles, tf_sec: int, tf_label: str):
         "confidence": confidence,
         "reason": reason
     }
+
 
 def analyze_strategy(candles, tf_sec: int, strategy: str):
     exp_min = TF_TO_EXP.get(tf_sec, 2)
@@ -471,8 +553,10 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
         "reason": reason
     }
 
+
 @app.get("/")
 async def root():
+    ensure_background_worker()
     return {
         "status": "online",
         "connected": sio.connected,
@@ -480,8 +564,10 @@ async def root():
         "candles_30s": {k: len(v) for k, v in candles_store[30].items()}
     }
 
+
 @app.get("/api/scan")
 async def scan_best(tf: int = 30, strategy: str = "trend"):
+    ensure_background_worker()
     tf_sec = tf if tf in (30, 60, 120, 300) else 30
     opportunities = []
     for sym, candles in candles_store[tf_sec].items():
@@ -498,8 +584,10 @@ async def scan_best(tf: int = 30, strategy: str = "trend"):
     opportunities.sort(key=lambda x: x["confidence"], reverse=True)
     return {"signals": opportunities}
 
+
 @app.get("/api/market")
 async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 30, strategy: str = "trend"):
+    ensure_background_worker()
     tf_sec = tf if tf in (30, 60, 120, 300) else 30
     candles = candles_store[tf_sec].get(symbol, [])
     indicators = analyze_strategy(candles, tf_sec, strategy)
@@ -512,5 +600,7 @@ async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 30, strategy: str = 
         "indicators": indicators
     }
 
+
 if __name__ == "__main__":
+    ensure_background_worker()
     uvicorn.run(app, host="0.0.0.0", port=8000)
