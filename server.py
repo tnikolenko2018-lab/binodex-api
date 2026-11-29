@@ -160,25 +160,23 @@ TF_TO_EXP = {
 }
 
 SUBSCRIPTIONS = [
-    {"symbol": "EUR/USD", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/USD", "otc": False, "interval": "1m"},
-    {"symbol": "USD/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/GBP", "otc": False, "interval": "1m"},
-    {"symbol": "AUD/USD", "otc": False, "interval": "1m"},
-    {"symbol": "USD/CAD", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "USD/CHF", "otc": False, "interval": "1m"},
+    # Обычные валютные пары (otc=False)
     {"symbol": "EUR/CAD", "otc": False, "interval": "1m"},
     {"symbol": "GBP/CAD", "otc": False, "interval": "1m"},
     {"symbol": "NZD/USD", "otc": False, "interval": "1m"},
+    {"symbol": "EUR/GBP", "otc": False, "interval": "1m"},
     {"symbol": "EUR/CHF", "otc": False, "interval": "1m"},
     {"symbol": "AUD/CAD", "otc": False, "interval": "1m"},
+    {"symbol": "AUD/USD", "otc": False, "interval": "1m"},
     {"symbol": "GBP/JPY", "otc": False, "interval": "1m"},
     {"symbol": "CAD/JPY", "otc": False, "interval": "1m"},
+    {"symbol": "EUR/JPY", "otc": False, "interval": "1m"},
     {"symbol": "GBP/AUD", "otc": False, "interval": "1m"},
     {"symbol": "EUR/AUD", "otc": False, "interval": "1m"},
     {"symbol": "GBP/CHF", "otc": False, "interval": "1m"},
     {"symbol": "CHF/JPY", "otc": False, "interval": "1m"},
+    {"symbol": "USD/CHF", "otc": False, "interval": "1m"},
+    # OTC-пары (otc=True)
     {"symbol": "EUR/USD", "otc": True, "interval": "1m"},
     {"symbol": "GBP/USD", "otc": True, "interval": "1m"},
     {"symbol": "AUD/USD", "otc": True, "interval": "1m"},
@@ -497,7 +495,85 @@ def calc_adx_series(highs, lows, closes, period=14):
 
 
 def get_tf_label(tf_sec: int) -> str:
-    return {30: "30С", 60: "1М", 120: "2М", 300: "5М"}.get(tf_sec, "30С")
+    return {30: "30С", 60: "1М", 120: "2М", 300: "5М"}.get(tf_sec, "1М")
+
+
+def analyze_scalp_1m(candles, tf_sec: int, tf_label: str):
+    exp_min = 1 if tf_sec == 60 else TF_TO_EXP.get(tf_sec, 1)
+    closes = [c["close"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
+    last_c = candles[-1]
+    prev_c = candles[-2]
+    price = last_c["close"]
+
+    ema9_now = calc_ema_series(closes, 9)[-1]
+    ema21_now = calc_ema_series(closes, 21)[-1]
+    adx_now = round(calc_adx_series(highs, lows, closes, 14)[-1], 1)
+
+    gains, losses = [], []
+    for i in range(len(closes) - 7, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0))
+        losses.append(max(-diff, 0))
+    avg_gain = sum(gains) / 7
+    avg_loss = sum(losses) / 7
+    rs = avg_gain / avg_loss if avg_loss != 0 else 100
+    rsi = round(100 - (100 / (1 + rs)), 1)
+
+    low5_now = min(lows[-5:])
+    high5_now = max(highs[-5:])
+    stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
+
+    body_now = abs(last_c["close"] - last_c["open"])
+    rng_now = max(last_c["high"] - last_c["low"], 1e-9)
+    body_ratio = body_now / rng_now
+    dist_pct = abs(price - ema9_now) / max(ema9_now, 1e-9) * 100
+
+    trend_label = "UP" if ema9_now > ema21_now else ("DOWN" if ema9_now < ema21_now else "FLAT")
+    signal = "NEUTRAL"
+    confidence = 0
+    reason = f"СКАЛЬП {tf_label}: ждём чистый 1-минутный импульс у EMA9 без перегрева."
+
+    if (
+        (price > ema9_now)
+        and (ema9_now >= ema21_now)
+        and (price > prev_c["high"])
+        and (body_ratio >= 0.5)
+        and (adx_now >= 20.0)
+        and (dist_pct <= 0.25)
+        and (50.0 <= rsi <= 76.0)
+    ):
+        signal = "BUY"
+        confidence = min(95, int(87 + min(body_ratio * 6, 5) + min((adx_now - 20) * 0.25, 3)))
+        reason = f"СКАЛЬП {tf_label} → Вход {exp_min} мин ВВЕРХ: пробой хая прошлой свечи, тело {int(body_ratio*100)}%, ADX {adx_now}."
+    elif (
+        (price < ema9_now)
+        and (ema9_now <= ema21_now)
+        and (price < prev_c["low"])
+        and (body_ratio >= 0.5)
+        and (adx_now >= 20.0)
+        and (dist_pct <= 0.25)
+        and (24.0 <= rsi <= 50.0)
+    ):
+        signal = "SELL"
+        confidence = min(95, int(87 + min(body_ratio * 6, 5) + min((adx_now - 20) * 0.25, 3)))
+        reason = f"СКАЛЬП {tf_label} → Вход {exp_min} мин ВНИЗ: пробой лоу прошлой свечи, тело {int(body_ratio*100)}%, ADX {adx_now}."
+
+    return {
+        "trend": trend_label,
+        "metric": round(dist_pct, 3),
+        "adx": adx_now,
+        "rsi": rsi,
+        "stoch": stoch,
+        "smc_zone": "СКАЛЬП 1М",
+        "smc_sweep": "ДА" if body_ratio >= 0.65 else "НЕТ",
+        "tf_sec": tf_sec,
+        "exp": exp_min,
+        "signal": signal,
+        "confidence": confidence,
+        "reason": reason,
+    }
 
 
 def analyze_smart_money(candles, tf_sec: int, tf_label: str):
@@ -598,6 +674,9 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
             "confidence": 0,
             "reason": f"ТФ {tf_label}: накопление свечей ({len(candles)}/26) для точного расчёта.",
         }
+
+    if strategy == "scalp":
+        return analyze_scalp_1m(candles, tf_sec, tf_label)
 
     if strategy == "smc":
         return analyze_smart_money(candles, tf_sec, tf_label)
