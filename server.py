@@ -16,19 +16,45 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbM
 MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=13"
 ADMIN_IDS = {6165460388}
 
+UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().strip('"').rstrip("/")
+UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"')
+
+REDIS_USERS_KEY = "aurelia:activated_users"
+REDIS_CODES_KEY = "aurelia:unused_codes"
 USERS_FILE = "activated_users.json"
 
 
-def load_users() -> set:
+def _redis_enabled() -> bool:
+    return bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
+
+
+def redis_cmd(*args):
+    if not _redis_enabled():
+        return None
+    try:
+        with httpx.Client(timeout=8) as client:
+            resp = client.post(
+                UPSTASH_REDIS_REST_URL,
+                headers={"Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}"},
+                json=list(args),
+            )
+            if resp.status_code == 200:
+                return resp.json().get("result")
+    except Exception:
+        pass
+    return None
+
+
+def _load_local_users() -> set[int]:
     try:
         with open(USERS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            return set(int(x) for x in data) if isinstance(data, list) else set()
+            return {int(x) for x in data} if isinstance(data, list) else set()
     except Exception:
         return set()
 
 
-def save_users(users: set) -> None:
+def _save_local_users(users: set[int]) -> None:
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
             json.dump(list(users), f)
@@ -36,8 +62,83 @@ def save_users(users: set) -> None:
         pass
 
 
-unused_codes = set()
-activated_users = load_users()
+def load_activated_users() -> set[int]:
+    local_users = _load_local_users()
+    if _redis_enabled():
+        res = redis_cmd("SMEMBERS", REDIS_USERS_KEY)
+        if isinstance(res, list):
+            users = set()
+            for item in res:
+                try:
+                    users.add(int(item))
+                except Exception:
+                    pass
+            if not users and local_users:
+                for uid in local_users:
+                    redis_cmd("SADD", REDIS_USERS_KEY, str(uid))
+                return local_users
+            return users
+    return local_users
+
+
+def add_activated_user(user_id: int) -> None:
+    uid = int(user_id)
+    activated_users.add(uid)
+    _save_local_users(activated_users)
+    if _redis_enabled():
+        redis_cmd("SADD", REDIS_USERS_KEY, str(uid))
+
+
+def is_user_activated(user_id: int) -> bool:
+    uid = int(user_id)
+    if uid in ADMIN_IDS or uid in activated_users:
+        return True
+    if _redis_enabled():
+        res = redis_cmd("SISMEMBER", REDIS_USERS_KEY, str(uid))
+        if res == 1 or res is True:
+            activated_users.add(uid)
+            _save_local_users(activated_users)
+            return True
+    return False
+
+
+def load_unused_codes() -> set[str]:
+    if _redis_enabled():
+        res = redis_cmd("SMEMBERS", REDIS_CODES_KEY)
+        if isinstance(res, list):
+            return {str(c).strip().upper() for c in res if str(c).strip()}
+    return set()
+
+
+def add_unused_code(code: str) -> None:
+    clean_code = code.strip().upper()
+    unused_codes.add(clean_code)
+    if _redis_enabled():
+        redis_cmd("SADD", REDIS_CODES_KEY, clean_code)
+
+
+def consume_unused_code(code: str) -> bool:
+    clean_code = code.strip().upper()
+    if _redis_enabled():
+        removed = redis_cmd("SREM", REDIS_CODES_KEY, clean_code)
+        unused_codes.discard(clean_code)
+        return removed == 1 or removed is True
+    if clean_code in unused_codes:
+        unused_codes.remove(clean_code)
+        return True
+    return False
+
+
+def get_unused_codes_count() -> int:
+    if _redis_enabled():
+        res = redis_cmd("SCARD", REDIS_CODES_KEY)
+        if isinstance(res, int):
+            return res
+    return len(unused_codes)
+
+
+unused_codes = load_unused_codes()
+activated_users = load_activated_users()
 
 candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
 last_prices = {}
@@ -78,7 +179,7 @@ async def connect():
             "method": "SUBSCRIBE",
             "symbol": sub["symbol"],
             "interval": sub["interval"],
-            "otc": sub["otc"]
+            "otc": sub["otc"],
         }
         await sio.emit("graphic", payload, namespace="/graphic")
         await asyncio.sleep(0.08)
@@ -97,7 +198,7 @@ def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
             "open": price,
             "high": price,
             "low": price,
-            "close": price
+            "close": price,
         })
         if len(candles) > 150:
             candles.pop(0)
@@ -131,7 +232,7 @@ async def _socket_loop():
                     socketio_path="market",
                     transports=["websocket"],
                     namespaces=["/graphic"],
-                    headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"}
+                    headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"},
                 )
             except Exception:
                 pass
@@ -203,11 +304,12 @@ async def send_tg_message(chat_id: int, text: str, reply_markup: dict | None = N
 
 async def issue_new_code(chat_id: int):
     code = generate_one_time_code()
-    unused_codes.add(code)
+    add_unused_code(code)
+    free_count = get_unused_codes_count()
     await send_tg_message(
         chat_id,
-        f"🔑 Одноразовый код (на 1 человека):\n<code>{code}</code>\n\nСвободных кодов: <b>{len(unused_codes)}</b>",
-        {"inline_keyboard": [[{"text": "🔑 Выдать ещё код", "callback_data": "gen_code"}]]}
+        f"🔑 Одноразовый код (на 1 человека):\n<code>{code}</code>\n\nСвободных кодов: <b>{free_count}</b>",
+        {"inline_keyboard": [[{"text": "🔑 Выдать ещё код", "callback_data": "gen_code"}]]},
     )
 
 
@@ -227,7 +329,7 @@ async def telegram_webhook(request: Request):
             async with httpx.AsyncClient(timeout=10) as client:
                 await client.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery",
-                    json={"callback_query_id": cb_id}
+                    json={"callback_query_id": cb_id},
                 )
 
         if chat_id and user_id:
@@ -237,16 +339,16 @@ async def telegram_webhook(request: Request):
                 else:
                     await send_tg_message(chat_id, f"⛔ Кнопка только для админа. Ваш ID: <code>{user_id}</code>")
             elif cb_data == "enter_code":
-                if user_id in activated_users or user_id in ADMIN_IDS:
+                if is_user_activated(user_id):
                     await send_tg_message(
                         chat_id,
                         "✅ <b>Доступ уже открыт!</b>",
-                        {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
+                        {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]},
                     )
                 else:
                     await send_tg_message(
                         chat_id,
-                        "🔑 <b>Напиши одноразовый код в чат следующим сообщением</b> (например, <code>A9K4-72M1</code>):"
+                        "🔑 <b>Напиши одноразовый код в чат следующим сообщением</b> (например, <code>A9K4-72M1</code>):",
                     )
         return {"ok": True}
 
@@ -273,40 +375,38 @@ async def telegram_webhook(request: Request):
                 {
                     "inline_keyboard": [
                         [{"text": "🔑 Выдать код", "callback_data": "gen_code"}],
-                        [{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]
+                        [{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}],
                     ]
-                }
+                },
             )
-        elif user_id in activated_users:
+        elif is_user_activated(user_id):
             await send_tg_message(
                 chat_id,
                 "👋 <b>Доступ к AURELIA AI подтверждён!</b>",
-                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
+                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]},
             )
         else:
             await send_tg_message(
                 chat_id,
                 "👋 <b>Добро пожаловать в AURELIA AI!</b>\n\nДоступ только по одноразовому коду. Нажми <b>«🔑 Ввести код»</b> или отправь код сообщением:",
-                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]}
+                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]},
             )
         return {"ok": True}
 
-    if user_id not in activated_users and user_id not in ADMIN_IDS:
+    if not is_user_activated(user_id):
         code_candidate = text.upper()
-        if code_candidate in unused_codes:
-            unused_codes.remove(code_candidate)
-            activated_users.add(user_id)
-            save_users(activated_users)
+        if consume_unused_code(code_candidate):
+            add_activated_user(user_id)
             await send_tg_message(
                 chat_id,
                 "✅ <b>Код принят!</b> Доступ открыт для вашего аккаунта.",
-                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
+                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]},
             )
         else:
             await send_tg_message(
                 chat_id,
                 "❌ <b>Неверный или уже использованный код.</b>\nЗапросите новый код у администратора и отправьте его сюда.",
-                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]}
+                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]},
             )
 
     return {"ok": True}
@@ -315,8 +415,7 @@ async def telegram_webhook(request: Request):
 @app.get("/api/check-access")
 async def check_access(user_id: int = 0):
     ensure_background_worker()
-    allowed = (user_id in activated_users) or (user_id in ADMIN_IDS)
-    return {"allowed": allowed}
+    return {"allowed": is_user_activated(user_id)}
 
 
 def calc_ema_series(values, period):
@@ -347,7 +446,7 @@ def calc_adx_series(highs, lows, closes, period=14):
         tr = max(
             highs[i] - lows[i],
             abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1])
+            abs(lows[i] - closes[i - 1]),
         )
         tr_list.append(tr)
         plus_dm_list.append(plus_dm)
@@ -355,12 +454,12 @@ def calc_adx_series(highs, lows, closes, period=14):
 
     dx_series = []
     for i in range(period - 1, len(tr_list)):
-        tr_sum = sum(tr_list[i - period + 1:i + 1])
+        tr_sum = sum(tr_list[i - period + 1 : i + 1])
         if tr_sum <= 1e-12:
             dx_series.append(0.0)
             continue
-        p_di = 100.0 * sum(plus_dm_list[i - period + 1:i + 1]) / tr_sum
-        m_di = 100.0 * sum(minus_dm_list[i - period + 1:i + 1]) / tr_sum
+        p_di = 100.0 * sum(plus_dm_list[i - period + 1 : i + 1]) / tr_sum
+        m_di = 100.0 * sum(minus_dm_list[i - period + 1 : i + 1]) / tr_sum
         denom = p_di + m_di
         dx = 100.0 * abs(p_di - m_di) / denom if denom > 1e-12 else 0.0
         dx_series.append(dx)
@@ -409,10 +508,16 @@ def analyze_smart_money(candles, tf_sec: int, tf_label: str):
             if ob_c["low"] <= price <= ob_c["high"] and c_now["close"] < c_now["open"]:
                 bear_ob_hit = True
 
-    smc_zone = "FVG + OB" if (bullish_fvg or bearish_fvg) and (bull_ob_hit or bear_ob_hit) else (
-        "SWEEP" if (sweep_high or sweep_low) else (
-            "ORDER BLOCK" if (bull_ob_hit or bear_ob_hit) else (
-                "FVG GAP" if (bullish_fvg or bearish_fvg) else "ДИАПАЗОН"
+    smc_zone = (
+        "FVG + OB"
+        if (bullish_fvg or bearish_fvg) and (bull_ob_hit or bear_ob_hit)
+        else (
+            "SWEEP"
+            if (sweep_high or sweep_low)
+            else (
+                "ORDER BLOCK"
+                if (bull_ob_hit or bear_ob_hit)
+                else ("FVG GAP" if (bullish_fvg or bearish_fvg) else "ДИАПАЗОН")
             )
         )
     )
@@ -445,7 +550,7 @@ def analyze_smart_money(candles, tf_sec: int, tf_label: str):
         "exp": exp_min,
         "signal": signal,
         "confidence": confidence,
-        "reason": reason
+        "reason": reason,
     }
 
 
@@ -466,7 +571,7 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
             "exp": exp_min,
             "signal": "WAIT",
             "confidence": 0,
-            "reason": f"ТФ {tf_label}: накопление свечей ({len(candles)}/26) для точного расчёта."
+            "reason": f"ТФ {tf_label}: накопление свечей ({len(candles)}/26) для точного расчёта.",
         }
 
     if strategy == "smc":
@@ -547,12 +652,28 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
         rng_now = max(last_c["high"] - last_c["low"], 1e-9)
         clean_candle = (body_now / rng_now) >= 0.45
 
-        if (ema9_now > ema21_now) and adx_rising and macd_up_ok and stoch_up_ok and bb_expanding and clean_candle and (price > prev_c["high"]):
+        if (
+            (ema9_now > ema21_now)
+            and adx_rising
+            and macd_up_ok
+            and stoch_up_ok
+            and bb_expanding
+            and clean_candle
+            and (price > prev_c["high"])
+        ):
             signal = "BUY"
             exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
             confidence = min(96, int(89 + min(exp_pct, 7)))
             reason = f"ТРЕНД ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ: ADX({adx_now}) растёт, Stoch вверх, MACD>0, BB расширен (+{exp_pct}%)."
-        elif (ema9_now < ema21_now) and adx_rising and macd_down_ok and stoch_down_ok and bb_expanding and clean_candle and (price < prev_c["low"]):
+        elif (
+            (ema9_now < ema21_now)
+            and adx_rising
+            and macd_down_ok
+            and stoch_down_ok
+            and bb_expanding
+            and clean_candle
+            and (price < prev_c["low"])
+        ):
             signal = "SELL"
             exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
             confidence = min(96, int(89 + min(exp_pct, 7)))
@@ -572,7 +693,7 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
         "exp": exp_min,
         "signal": signal,
         "confidence": confidence,
-        "reason": reason
+        "reason": reason,
     }
 
 
@@ -582,8 +703,9 @@ async def root():
     return {
         "status": "online",
         "connected": sio.connected,
+        "redis_enabled": _redis_enabled(),
         "symbols": list(last_prices.keys()),
-        "candles_30s": {k: len(v) for k, v in candles_store[30].items()}
+        "candles_30s": {k: len(v) for k, v in candles_store[30].items()},
     }
 
 
@@ -601,7 +723,7 @@ async def scan_best(tf: int = 30, strategy: str = "trend"):
                 "signal": res["signal"],
                 "confidence": res["confidence"],
                 "exp": res["exp"],
-                "reason": res["reason"]
+                "reason": res["reason"],
             })
     opportunities.sort(key=lambda x: x["confidence"], reverse=True)
     return {"signals": opportunities}
@@ -619,7 +741,7 @@ async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 30, strategy: str = 
         "exp": indicators["exp"],
         "price": last_prices.get(symbol),
         "candles": candles,
-        "indicators": indicators
+        "indicators": indicators,
     }
 
 
