@@ -161,23 +161,19 @@ TF_TO_EXP = {
 
 SUBSCRIPTIONS = [
     {"symbol": "EUR/USD", "otc": False, "interval": "1m"},
-    {"symbol": "USD/CAD", "otc": False, "interval": "1m"},
+    {"symbol": "GBP/USD", "otc": False, "interval": "1m"},
     {"symbol": "USD/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "USD/CHF", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/CAD", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/CAD", "otc": False, "interval": "1m"},
-    {"symbol": "NZD/USD", "otc": False, "interval": "1m"},
     {"symbol": "EUR/GBP", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/CHF", "otc": False, "interval": "1m"},
-    {"symbol": "AUD/CAD", "otc": False, "interval": "1m"},
     {"symbol": "AUD/USD", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "CAD/JPY", "otc": False, "interval": "1m"},
+    {"symbol": "USD/CAD", "otc": False, "interval": "1m"},
     {"symbol": "EUR/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/AUD", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/AUD", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/CHF", "otc": False, "interval": "1m"},
-    {"symbol": "CHF/JPY", "otc": False, "interval": "1m"},
+    {"symbol": "EUR/USD", "otc": True, "interval": "1m"},
+    {"symbol": "GBP/USD", "otc": True, "interval": "1m"},
+    {"symbol": "AUD/USD", "otc": True, "interval": "1m"},
+    {"symbol": "GBP/JPY", "otc": True, "interval": "1m"},
+    {"symbol": "USD/CHF", "otc": True, "interval": "1m"},
+    {"symbol": "BTC", "otc": True, "interval": "1m"},
+    {"symbol": "ETH", "otc": True, "interval": "1m"},
 ]
 
 sio = socketio.AsyncClient(reconnection=True, reconnection_delay=3)
