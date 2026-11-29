@@ -12,7 +12,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbMt0")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbMt0").strip()
 MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=13"
 ADMIN_IDS = {6165460388}
 
@@ -30,6 +30,7 @@ def _redis_enabled() -> bool:
 
 def redis_cmd(*args):
     if not _redis_enabled():
+        print("[REDIS] disabled: missing URL or TOKEN", flush=True)
         return None
     try:
         with httpx.Client(timeout=8) as client:
@@ -38,11 +39,17 @@ def redis_cmd(*args):
                 headers={"Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}"},
                 json=list(args),
             )
-            if resp.status_code == 200:
-                return resp.json().get("result")
-    except Exception:
-        pass
-    return None
+            if resp.status_code != 200:
+                print(f"[REDIS] HTTP {resp.status_code} on {args}: {resp.text[:200]}", flush=True)
+                return None
+            data = resp.json()
+            if data.get("error"):
+                print(f"[REDIS] API error on {args}: {data.get('error')}", flush=True)
+                return None
+            return data.get("result")
+    except Exception as e:
+        print(f"[REDIS] exception on {args}: {e}", flush=True)
+        return None
 
 
 def _load_local_users() -> set[int]:
@@ -114,13 +121,15 @@ def add_unused_code(code: str) -> None:
     clean_code = code.strip().upper()
     unused_codes.add(clean_code)
     if _redis_enabled():
-        redis_cmd("SADD", REDIS_CODES_KEY, clean_code)
+        res = redis_cmd("SADD", REDIS_CODES_KEY, clean_code)
+        print(f"[REDIS] SADD {clean_code} -> {res}", flush=True)
 
 
 def consume_unused_code(code: str) -> bool:
     clean_code = code.strip().upper()
     if _redis_enabled():
         removed = redis_cmd("SREM", REDIS_CODES_KEY, clean_code)
+        print(f"[REDIS] SREM {clean_code} -> {removed}", flush=True)
         unused_codes.discard(clean_code)
         return removed == 1 or removed is True
     if clean_code in unused_codes:
@@ -317,6 +326,10 @@ async def issue_new_code(chat_id: int):
 async def telegram_webhook(request: Request):
     ensure_background_worker()
     data = await request.json()
+    msg_preview = data.get("message") or data.get("callback_query") or {}
+    from_id = (msg_preview.get("from") or {}).get("id")
+    txt_preview = msg_preview.get("text") or msg_preview.get("data") or ""
+    print(f"[WEBHOOK] from={from_id} payload={str(txt_preview)[:80]}", flush=True)
 
     cb = data.get("callback_query") or {}
     if cb:
@@ -700,10 +713,12 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
 @app.get("/")
 async def root():
     ensure_background_worker()
+    ping_res = redis_cmd("PING") if _redis_enabled() else None
     return {
         "status": "online",
         "connected": sio.connected,
         "redis_enabled": _redis_enabled(),
+        "redis_ping": ping_res,
         "symbols": list(last_prices.keys()),
         "candles_30s": {k: len(v) for k, v in candles_store[30].items()},
     }
