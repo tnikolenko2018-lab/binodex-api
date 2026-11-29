@@ -1,15 +1,29 @@
 import asyncio
 import math
+import os
+import secrets
+import string
 from contextlib import asynccontextmanager
+import httpx
 import socketio
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=12"
+# Укажи свой числовой Telegram ID для генерации кодов через /newcode
+ADMIN_IDS = {0}
+
+# Хранилище одноразовых кодов и активированных пользователей
+# В памяти сервера: unused_codes = set(), activated_users = set(), pending_code_users = set()
+unused_codes = set()
+activated_users = set()
+pending_code_users = set()
 
 candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
 last_prices = {}
 
-# ТФ (сек) -> время экспирации (мин): 30с->2м, 1м->3м, 2м->5м, 5м->15м
 TF_TO_EXP = {
     30: 2,
     60: 3,
@@ -126,6 +140,85 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+def generate_one_time_code() -> str:
+    alphabet = string.ascii_uppercase + string.digits
+    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
+    part2 = "".join(secrets.choice(alphabet) for _ in range(4))
+    return f"{part1}-{part2}"
+
+async def send_tg_message(chat_id: int, text: str, reply_markup: dict | None = None):
+    if not BOT_TOKEN:
+        return
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    async with httpx.AsyncClient(timeout=10) as client:
+        await client.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
+
+@app.post("/webhook/telegram")
+async def telegram_webhook(request: Request):
+    data = await request.json()
+    msg = data.get("message") or {}
+    user_id = (msg.get("from") or {}).get("id")
+    chat_id = (msg.get("chat") or {}).get("id")
+    text = (msg.get("text") or "").strip()
+
+    if not chat_id or not user_id:
+        return {"ok": True}
+
+    # Команда для тебя (админа): создать новый одноразовый код
+    if text.startswith("/newcode"):
+        if user_id in ADMIN_IDS:
+            code = generate_one_time_code()
+            unused_codes.add(code)
+            await send_tg_message(
+                chat_id,
+                f"🔑 Создан одноразовый код (на 1 человека):\n<code>{code}</code>\n\nСвободных кодов в базе: <b>{len(unused_codes)}</b>"
+            )
+        else:
+            await send_tg_message(chat_id, "⛔ Эта команда доступна только администратору.")
+        return {"ok": True}
+
+    if text.startswith("/start"):
+        if user_id in activated_users or user_id in ADMIN_IDS:
+            await send_tg_message(
+                chat_id,
+                "👋 <b>С возвращением в AURELIA AI!</b>\nДоступ подтверждён. Нажми кнопку ниже, чтобы открыть терминал:",
+                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
+            )
+        else:
+            pending_code_users.add(user_id)
+            await send_tg_message(
+                chat_id,
+                "👋 <b>Добро пожаловать в AURELIA AI!</b>\n\nТерминал доступен только участникам торговли по одноразовому коду.\n<b>Введите код доступа</b>, который выдал администратор:"
+            )
+        return {"ok": True}
+
+    # Если пользователь не активирован — проверяем введённый текст как одноразовый код
+    if user_id not in activated_users and user_id not in ADMIN_IDS:
+        code_candidate = text.upper()
+        if code_candidate in unused_codes:
+            unused_codes.remove(code_candidate)
+            activated_users.add(user_id)
+            pending_code_users.discard(user_id)
+            await send_tg_message(
+                chat_id,
+                "✅ <b>Код принят!</b> Доступ открыт для твоего аккаунта.\nНажми кнопку ниже, чтобы запустить терминал:",
+                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]}
+            )
+        else:
+            await send_tg_message(
+                chat_id,
+                "❌ <b>Неверный или уже использованный код.</b>\nЗапроси новый одноразовый код у администратора и отправь его сюда."
+            )
+
+    return {"ok": True}
+
+@app.get("/api/check-access")
+async def check_access(user_id: int = 0):
+    allowed = (user_id in activated_users) or (user_id in ADMIN_IDS)
+    return {"allowed": allowed}
 
 def calc_ema_series(values, period):
     k = 2 / (period + 1)
@@ -297,7 +390,6 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     adx_prev = adx_series[-2]
     adx_rising = (adx_now >= 22.0) and (adx_series[-1] >= adx_prev)
 
-    # RSI (7)
     gains, losses = [], []
     for i in range(len(closes) - 7, len(closes)):
         diff = closes[i] - closes[i - 1]
@@ -308,7 +400,6 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     rs = avg_gain / avg_loss if avg_loss != 0 else 100
     rsi = round(100 - (100 / (1 + rs)), 1)
 
-    # Stochastic %K (5) текущий и предыдущий для проверки направления снизу вверх / сверху вниз
     low5_now = min(lows[-5:])
     high5_now = max(highs[-5:])
     stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
@@ -324,7 +415,6 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     reason = ""
 
     if strategy == "extremes":
-        # Схождение RSI + Stochastic + MACD в верхней зоне (PUT) или нижней зоне (CALL)
         macd_high_zone = (macd_now > 0) and (macd_now >= max(macd_series[-10:]) * 0.75)
         macd_low_zone = (macd_now < 0) and (macd_now <= min(macd_series[-10:]) * 0.75)
 
@@ -339,8 +429,6 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
         else:
             reason = f"ТФ {tf_label}: ждём схождения RSI ({rsi}), Stoch ({stoch}%) и MACD на верхах или низах."
     else:
-        # Усиленная трендовая стратегия без ложных пробоев:
-        # ADX >= 22 и растёт + Stoch идёт вверх/вниз + MACD подтверждает + расширение Bollinger Bands
         macd_up_ok = (macd_now > 0) and (macd_now >= macd_prev)
         macd_down_ok = (macd_now < 0) and (macd_now <= macd_prev)
 
