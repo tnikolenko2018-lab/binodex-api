@@ -6,16 +6,15 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-# Свечи по таймфреймам в секундах: 30с, 60с (1м), 120с (2м), 300с (5м)
 candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
 last_prices = {}
 
-# Соответствие ТФ (в сек) -> время экспирации (в мин)
+# ТФ (сек) -> время экспирации (мин): 30с->2м, 1м->3м, 2м->5м, 5м->15м
 TF_TO_EXP = {
-    30: 3,    # 30 сек -> вход на 3 мин
-    60: 5,    # 1 мин  -> вход на 5 мин
-    120: 5,   # 2 мин  -> вход на 5 мин
-    300: 15,  # 5 мин  -> вход на 15 мин
+    30: 2,
+    60: 3,
+    120: 5,
+    300: 15,
 }
 
 SUBSCRIPTIONS = [
@@ -141,11 +140,48 @@ def calc_bb_width(closes_slice):
     var = sum((x - sma) ** 2 for x in closes_slice) / n
     return 4.0 * math.sqrt(var)
 
+def calc_adx_series(highs, lows, closes, period=14):
+    n = len(closes)
+    if n < period + 2:
+        return [20.0] * n
+    tr_list, plus_dm_list, minus_dm_list = [], [], []
+    for i in range(1, n):
+        up_move = highs[i] - highs[i - 1]
+        down_move = lows[i - 1] - lows[i]
+        plus_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
+        minus_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1])
+        )
+        tr_list.append(tr)
+        plus_dm_list.append(plus_dm)
+        minus_dm_list.append(minus_dm)
+
+    dx_series = []
+    for i in range(period - 1, len(tr_list)):
+        tr_sum = sum(tr_list[i - period + 1:i + 1])
+        if tr_sum <= 1e-12:
+            dx_series.append(0.0)
+            continue
+        p_di = 100.0 * sum(plus_dm_list[i - period + 1:i + 1]) / tr_sum
+        m_di = 100.0 * sum(minus_dm_list[i - period + 1:i + 1]) / tr_sum
+        denom = p_di + m_di
+        dx = 100.0 * abs(p_di - m_di) / denom if denom > 1e-12 else 0.0
+        dx_series.append(dx)
+
+    if not dx_series:
+        return [20.0] * n
+    adx_vals = calc_ema_series(dx_series, period)
+    pad_len = n - len(adx_vals)
+    return [adx_vals[0]] * pad_len + adx_vals
+
 def get_tf_label(tf_sec: int) -> str:
     return {30: "30С", 60: "1М", 120: "2М", 300: "5М"}.get(tf_sec, "30С")
 
 def analyze_smart_money(candles, tf_sec: int, tf_label: str):
-    exp_min = TF_TO_EXP.get(tf_sec, 3)
+    exp_min = TF_TO_EXP.get(tf_sec, 2)
     c_prev2, c_prev1, c_now = candles[-3], candles[-2], candles[-1]
     price = c_now["close"]
 
@@ -204,6 +240,7 @@ def analyze_smart_money(candles, tf_sec: int, tf_label: str):
     return {
         "trend": "UP" if signal == "BUY" else ("DOWN" if signal == "SELL" else "FLAT"),
         "metric": 0.0,
+        "adx": 0.0,
         "rsi": 50.0,
         "stoch": 50.0,
         "smc_zone": smc_zone,
@@ -216,13 +253,14 @@ def analyze_smart_money(candles, tf_sec: int, tf_label: str):
     }
 
 def analyze_strategy(candles, tf_sec: int, strategy: str):
-    exp_min = TF_TO_EXP.get(tf_sec, 3)
+    exp_min = TF_TO_EXP.get(tf_sec, 2)
     tf_label = get_tf_label(tf_sec)
 
     if len(candles) < 26:
         return {
             "trend": "WAIT",
             "metric": 0.0,
+            "adx": 0.0,
             "rsi": 50.0,
             "stoch": 50.0,
             "smc_zone": "СБОР",
@@ -241,6 +279,7 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     highs = [c["high"] for c in candles]
     lows = [c["low"] for c in candles]
     last_c = candles[-1]
+    prev_c = candles[-2]
     price = last_c["close"]
 
     ema9_list = calc_ema_series(closes, 9)
@@ -253,6 +292,12 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     macd_now = macd_series[-1]
     macd_prev = macd_series[-2]
 
+    adx_series = calc_adx_series(highs, lows, closes, 14)
+    adx_now = round(adx_series[-1], 1)
+    adx_prev = adx_series[-2]
+    adx_rising = (adx_now >= 22.0) and (adx_series[-1] >= adx_prev)
+
+    # RSI (7)
     gains, losses = [], []
     for i in range(len(closes) - 7, len(closes)):
         diff = closes[i] - closes[i - 1]
@@ -263,9 +308,15 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     rs = avg_gain / avg_loss if avg_loss != 0 else 100
     rsi = round(100 - (100 / (1 + rs)), 1)
 
-    low5 = min(lows[-5:])
-    high5 = max(highs[-5:])
-    stoch = round(((price - low5) / (high5 - low5) * 100) if (high5 - low5) > 0 else 50.0, 1)
+    # Stochastic %K (5) текущий и предыдущий для проверки направления снизу вверх / сверху вниз
+    low5_now = min(lows[-5:])
+    high5_now = max(highs[-5:])
+    stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
+
+    prev_close = closes[-2]
+    low5_prev = min(lows[-6:-1])
+    high5_prev = max(highs[-6:-1])
+    stoch_prev = ((prev_close - low5_prev) / (high5_prev - low5_prev) * 100) if (high5_prev - low5_prev) > 0 else 50.0
 
     trend_label = "UP" if ema9_now > ema21_now else ("DOWN" if ema9_now < ema21_now else "FLAT")
     signal = "NEUTRAL"
@@ -273,49 +324,54 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     reason = ""
 
     if strategy == "extremes":
-        ext_exp = 3 if tf_sec in (30, 60) else (5 if tf_sec == 120 else 15)
-        macd_peak_high = (macd_now > 0) and (macd_now >= max(macd_series[-10:]) * 0.85)
-        macd_peak_low = (macd_now < 0) and (macd_now <= min(macd_series[-10:]) * 0.85)
+        # Схождение RSI + Stochastic + MACD в верхней зоне (PUT) или нижней зоне (CALL)
+        macd_high_zone = (macd_now > 0) and (macd_now >= max(macd_series[-10:]) * 0.75)
+        macd_low_zone = (macd_now < 0) and (macd_now <= min(macd_series[-10:]) * 0.75)
 
-        if (rsi >= 70) and (stoch >= 78) and macd_peak_high:
+        if (rsi >= 68) and (stoch >= 75) and macd_high_zone:
             signal = "SELL"
-            exp_min = ext_exp
-            confidence = min(95, int(87 + (rsi - 70) * 0.4))
-            reason = f"ВЕРХИ ТФ {tf_label} → Вход {exp_min} мин ВНИЗ (PUT): RSI({rsi}), Stoch({stoch}%) и MACD сошлись наверху."
-        elif (rsi <= 30) and (stoch <= 22) and macd_peak_low:
+            confidence = min(95, int(88 + (rsi - 68) * 0.35))
+            reason = f"ВЕРХИ ТФ {tf_label} → Вход {exp_min} мин ВНИЗ (PUT): RSI({rsi}), Stoch({stoch}%) и MACD сошлись вверху."
+        elif (rsi <= 32) and (stoch <= 25) and macd_low_zone:
             signal = "BUY"
-            exp_min = ext_exp
-            confidence = min(95, int(87 + (30 - rsi) * 0.4))
+            confidence = min(95, int(88 + (32 - rsi) * 0.35))
             reason = f"НИЗЫ ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ (CALL): RSI({rsi}), Stoch({stoch}%) и MACD сошлись внизу."
         else:
-            exp_min = ext_exp
             reason = f"ТФ {tf_label}: ждём схождения RSI ({rsi}), Stoch ({stoch}%) и MACD на верхах или низах."
     else:
-        fresh_cross_up = (ema9_now > ema21_now) and any(ema9_list[-i] <= ema21_list[-i] for i in range(2, 5))
-        fresh_cross_down = (ema9_now < ema21_now) and any(ema9_list[-i] >= ema21_list[-i] for i in range(2, 5))
-        macd_cross_up = (macd_now > 0) and (macd_prev <= 0 or macd_series[-3] <= 0)
-        macd_cross_down = (macd_now < 0) and (macd_prev >= 0 or macd_series[-3] >= 0)
+        # Усиленная трендовая стратегия без ложных пробоев:
+        # ADX >= 22 и растёт + Stoch идёт вверх/вниз + MACD подтверждает + расширение Bollinger Bands
+        macd_up_ok = (macd_now > 0) and (macd_now >= macd_prev)
+        macd_down_ok = (macd_now < 0) and (macd_now <= macd_prev)
+
+        stoch_up_ok = (stoch > stoch_prev) and (stoch >= 40)
+        stoch_down_ok = (stoch < stoch_prev) and (stoch <= 60)
 
         bb_w_now = calc_bb_width(closes[-20:])
         bb_w_prev = calc_bb_width(closes[-22:-2])
-        bb_expanding = bb_w_now > bb_w_prev * 1.03
+        bb_expanding = bb_w_now > bb_w_prev * 1.04
 
-        if (ema9_now > ema21_now) and (macd_now > 0) and (fresh_cross_up or macd_cross_up) and bb_expanding and (price > last_c["open"]):
+        body_now = abs(last_c["close"] - last_c["open"])
+        rng_now = max(last_c["high"] - last_c["low"], 1e-9)
+        clean_candle = (body_now / rng_now) >= 0.45
+
+        if (ema9_now > ema21_now) and adx_rising and macd_up_ok and stoch_up_ok and bb_expanding and clean_candle and (price > prev_c["high"]):
             signal = "BUY"
             exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
-            confidence = min(95, int(88 + min(exp_pct, 7)))
-            reason = f"ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ: EMA9>EMA21, MACD>0 и канал BB расширился (+{exp_pct}%)."
-        elif (ema9_now < ema21_now) and (macd_now < 0) and (fresh_cross_down or macd_cross_down) and bb_expanding and (price < last_c["open"]):
+            confidence = min(96, int(89 + min(exp_pct, 7)))
+            reason = f"ТРЕНД ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ: ADX({adx_now}) растёт, Stoch вверх, MACD>0, BB расширен (+{exp_pct}%)."
+        elif (ema9_now < ema21_now) and adx_rising and macd_down_ok and stoch_down_ok and bb_expanding and clean_candle and (price < prev_c["low"]):
             signal = "SELL"
             exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
-            confidence = min(95, int(88 + min(exp_pct, 7)))
-            reason = f"ТФ {tf_label} → Вход {exp_min} мин ВНИЗ: EMA9<EMA21, MACD<0 и канал BB расширился (+{exp_pct}%)."
+            confidence = min(96, int(89 + min(exp_pct, 7)))
+            reason = f"ТРЕНД ТФ {tf_label} → Вход {exp_min} мин ВНИЗ: ADX({adx_now}) растёт, Stoch вниз, MACD<0, BB расширен (+{exp_pct}%)."
         else:
-            reason = f"ТФ {tf_label}: ждём пересечения EMA(9/21) + MACD(0) + расширения канала Боллинджера."
+            reason = f"ТФ {tf_label}: фильтр от ложного пробоя (ADX {adx_now}, Stoch {stoch}%, MACD, BB) ждёт чистого импульса."
 
     return {
         "trend": trend_label,
         "metric": round(macd_now * 100000, 2),
+        "adx": adx_now,
         "rsi": rsi,
         "stoch": stoch,
         "smc_zone": "—",
