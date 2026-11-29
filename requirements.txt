@@ -3,3 +3,4 @@ uvicorn
 python-socketio[client]
 websockets
 aiohttp
+httpx
