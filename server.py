@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import os
 import secrets
@@ -15,8 +16,28 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbM
 MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=13"
 ADMIN_IDS = {6165460388}
 
+USERS_FILE = "activated_users.json"
+
+
+def load_users() -> set:
+    try:
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return set(int(x) for x in data) if isinstance(data, list) else set()
+    except Exception:
+        return set()
+
+
+def save_users(users: set) -> None:
+    try:
+        with open(USERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(list(users), f)
+    except Exception:
+        pass
+
+
 unused_codes = set()
-activated_users = set()
+activated_users = load_users()
 
 candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
 last_prices = {}
@@ -275,6 +296,7 @@ async def telegram_webhook(request: Request):
         if code_candidate in unused_codes:
             unused_codes.remove(code_candidate)
             activated_users.add(user_id)
+            save_users(activated_users)
             await send_tg_message(
                 chat_id,
                 "✅ <b>Код принят!</b> Доступ открыт для вашего аккаунта.",
