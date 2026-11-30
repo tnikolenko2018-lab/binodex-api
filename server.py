@@ -449,33 +449,6 @@ def calc_ema_series(values, period: int):
     return series
 
 
-def calc_macd_series(closes, fast: int = 12, slow: int = 26, signal_period: int = 9):
-    if len(closes) < slow + signal_period:
-        n = len(closes)
-        return [0.0] * n, [0.0] * n, [0.0] * n
-
-    ema_fast = calc_ema_series(closes, fast)
-    ema_slow = calc_ema_series(closes, slow)
-    macd_line = [f - s for f, s in zip(ema_fast, ema_slow)]
-    signal_line = calc_ema_series(macd_line, signal_period)
-    hist = [m - sig for m, sig in zip(macd_line, signal_line)]
-    return macd_line, signal_line, hist
-
-
-def calc_ao_series(candles, fast: int = 5, slow: int = 34):
-    medians = [(float(c["high"]) + float(c["low"])) / 2.0 for c in candles]
-    if not medians:
-        return []
-    sma_fast = []
-    sma_slow = []
-    for i in range(len(medians)):
-        f_slice = medians[max(0, i - fast + 1): i + 1]
-        s_slice = medians[max(0, i - slow + 1): i + 1]
-        sma_fast.append(sum(f_slice) / len(f_slice))
-        sma_slow.append(sum(s_slice) / len(s_slice))
-    return [f - s for f, s in zip(sma_fast, sma_slow)]
-
-
 def calc_bb_width(closes_slice):
     n = len(closes_slice)
     sma = sum(closes_slice) / n
@@ -526,7 +499,7 @@ def get_tf_label(tf_sec: int) -> str:
 
 
 def analyze_extremes(candles, tf_sec: int, tf_label: str):
-    exp_min = TF_TO_EXP.get(tf_sec, 1)
+    exp_min = TF_TO_EXP.get(tf_sec, 3)
     closes = [c["close"] for c in candles]
     highs = [c["high"] for c in candles]
     lows = [c["low"] for c in candles]
@@ -586,13 +559,22 @@ def analyze_extremes(candles, tf_sec: int, tf_label: str):
     }
 
 
-def analyze_scalp_1m(candles, tf_sec: int, tf_label: str):
-    exp_min = 1
+def analyze_scalp_ema(candles, tf_sec: int, tf_label: str):
+    exp_min = 3 if tf_sec in (30, 60) else 5
     closes = [c["close"] for c in candles]
     highs = [c["high"] for c in candles]
     lows = [c["low"] for c in candles]
     last_c = candles[-1]
+    prev_c = candles[-2]
     price = last_c["close"]
+
+    ema9_series = calc_ema_series(closes, 9)
+    ema21_series = calc_ema_series(closes, 21)
+
+    ema9_now = ema9_series[-1]
+    ema9_prev = ema9_series[-2] if len(ema9_series) > 1 else ema9_now
+    ema21_now = ema21_series[-1]
+    ema21_prev = ema21_series[-2] if len(ema21_series) > 1 else ema21_now
 
     adx_now = round(calc_adx_series(highs, lows, closes, 14)[-1], 1)
 
@@ -610,56 +592,59 @@ def analyze_scalp_1m(candles, tf_sec: int, tf_label: str):
     high5_now = max(highs[-5:])
     stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
 
-    macd_line, signal_line, _ = calc_macd_series(closes, 12, 26, 9)
-    ao_series = calc_ao_series(candles, 5, 34)
-
-    macd_now = macd_line[-1]
-    macd_prev = macd_line[-2] if len(macd_line) > 1 else macd_now
-    sig_now = signal_line[-1]
-    sig_prev = signal_line[-2] if len(signal_line) > 1 else sig_now
-
-    ao_now = ao_series[-1] if ao_series else 0.0
-    ao_prev = ao_series[-2] if len(ao_series) > 1 else ao_now
-
-    zero_eps = max(abs(price) * 1e-6, 1e-7)
-    macd_not_on_zero = abs(macd_now) > zero_eps
-
-    macd_cross_or_up = (
-        (macd_prev <= sig_prev and macd_now > sig_now)
-        or (macd_prev <= 0 and macd_now > 0)
-        or (macd_now > 0 and macd_now > macd_prev)
+    tol = max(price * 0.0012, 1e-6)
+    touch_ema9 = (last_c["low"] <= ema9_now + tol and last_c["high"] >= ema9_now - tol) or (
+        prev_c["low"] <= ema9_prev + tol and prev_c["high"] >= ema9_prev - tol
     )
-    macd_cross_or_down = (
-        (macd_prev >= sig_prev and macd_now < sig_now)
-        or (macd_prev >= 0 and macd_now < 0)
-        or (macd_now < 0 and macd_now < macd_prev)
+    touch_ema21 = (last_c["low"] <= ema21_now + tol and last_c["high"] >= ema21_now - tol) or (
+        prev_c["low"] <= ema21_prev + tol and prev_c["high"] >= ema21_prev - tol
     )
+    pullback_to_ema = touch_ema9 or touch_ema21
 
-    ao_rising = ao_now > ao_prev
-    ao_falling = ao_now < ao_prev
+    ema9_up = ema9_now > ema9_prev
+    ema21_up = ema21_now > ema21_prev
+    ema9_down = ema9_now < ema9_prev
+    ema21_down = ema21_now < ema21_prev
 
-    trend_label = "UP" if macd_now > 0 else ("DOWN" if macd_now < 0 else "FLAT")
+    bull_candle = last_c["close"] > last_c["open"]
+    bear_candle = last_c["close"] < last_c["open"]
+
+    trend_label = (
+        "UP"
+        if (ema9_now > ema21_now and ema9_up and ema21_up)
+        else ("DOWN" if (ema9_now < ema21_now and ema9_down and ema21_down) else "FLAT")
+    )
     signal = "NEUTRAL"
     confidence = 0
-    reason = f"СКАЛЬП 1М (проверка 15с): ждём MACD (12,26,9) вне 0 и гистограмму AO в одну сторону."
+    reason = f"EMA 9 / EMA 21 ({tf_label}): ждём возврат к EMA9/EMA21, направление обеих линий и свечу подтверждения."
 
-    if macd_not_on_zero and macd_now > 0 and macd_cross_or_up and ao_rising:
+    if (ema9_now > ema21_now) and ema9_up and ema21_up and pullback_to_ema and bull_candle:
         signal = "BUY"
-        confidence = min(95, int(86 + min(abs(ao_now - ao_prev) * 100000, 6) + (3 if macd_now > sig_now else 0)))
-        reason = f"СКАЛЬП 1М → Вход {exp_min} мин ВВЕРХ: MACD выше 0 с импульсом вверх, гистограмма AO растёт."
-    elif macd_not_on_zero and macd_now < 0 and macd_cross_or_down and ao_falling:
+        zone_txt = "EMA9/EMA21" if (touch_ema9 and touch_ema21) else ("EMA9" if touch_ema9 else "EMA21")
+        confidence = min(
+            95,
+            int(86 + (4 if touch_ema9 and touch_ema21 else 2) + min(abs(price - ema9_now) / max(price, 1e-9) * 1000, 5)),
+        )
+        reason = f"EMA 9 / EMA 21 ({tf_label}) → CALL {exp_min} мин ВВЕРХ: EMA9 > EMA21, обе вверх, откат к {zone_txt} + бычья свеча."
+    elif (ema9_now < ema21_now) and ema9_down and ema21_down and pullback_to_ema and bear_candle:
         signal = "SELL"
-        confidence = min(95, int(86 + min(abs(ao_prev - ao_now) * 100000, 6) + (3 if macd_now < sig_now else 0)))
-        reason = f"СКАЛЬП 1М → Вход {exp_min} мин ВНИЗ: MACD ниже 0 с импульсом вниз, гистограмма AO падает."
+        zone_txt = "EMA9/EMA21" if (touch_ema9 and touch_ema21) else ("EMA9" if touch_ema9 else "EMA21")
+        confidence = min(
+            95,
+            int(86 + (4 if touch_ema9 and touch_ema21 else 2) + min(abs(price - ema9_now) / max(price, 1e-9) * 1000, 5)),
+        )
+        reason = f"EMA 9 / EMA 21 ({tf_label}) → PUT {exp_min} мин ВНИЗ: EMA9 < EMA21, обе вниз, откат к {zone_txt} + медвежья свеча."
+
+    dist_pct = abs(price - ema9_now) / max(ema9_now, 1e-9) * 100
 
     return {
         "trend": trend_label,
-        "metric": round(macd_now, 6),
+        "metric": round(dist_pct, 3),
         "adx": adx_now,
         "rsi": rsi,
         "stoch": stoch,
-        "smc_zone": "MACD(12,26,9) + AO",
-        "smc_sweep": "ДА" if (macd_cross_or_up or macd_cross_or_down) else "НЕТ",
+        "smc_zone": "EMA 9 / EMA 21",
+        "smc_sweep": "ДА" if pullback_to_ema else "НЕТ",
         "tf_sec": tf_sec,
         "exp": exp_min,
         "signal": signal,
@@ -669,7 +654,7 @@ def analyze_scalp_1m(candles, tf_sec: int, tf_label: str):
 
 
 def analyze_smart_money(candles, tf_sec: int, tf_label: str):
-    exp_min = TF_TO_EXP.get(tf_sec, 2)
+    exp_min = TF_TO_EXP.get(tf_sec, 3)
     c_prev2, c_prev1, c_now = candles[-3], candles[-2], candles[-1]
     price = c_now["close"]
 
@@ -748,7 +733,7 @@ def analyze_smart_money(candles, tf_sec: int, tf_label: str):
 
 
 def analyze_strategy(candles, tf_sec: int, strategy: str):
-    exp_min = 1 if strategy == "scalp" else TF_TO_EXP.get(tf_sec, 2)
+    exp_min = (3 if tf_sec in (30, 60) else 5) if strategy == "scalp" else TF_TO_EXP.get(tf_sec, 3)
     tf_label = get_tf_label(tf_sec)
 
     if len(candles) < 26:
@@ -768,7 +753,7 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
         }
 
     if strategy == "scalp":
-        return analyze_scalp_1m(candles, tf_sec, tf_label)
+        return analyze_scalp_ema(candles, tf_sec, tf_label)
 
     if strategy == "smc":
         return analyze_smart_money(candles, tf_sec, tf_label)
