@@ -1,936 +1,913 @@
-import asyncio
-import json
-import math
-import os
-import secrets
-import string
-import threading
-from contextlib import asynccontextmanager
-import httpx
-import socketio
-from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
-import uvicorn
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>AURELIA AI</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: #070b14;
+      --card: #0e1626;
+      --card-2: #131e33;
+      --border: rgba(255, 255, 255, 0.08);
+      --text: #eef3ff;
+      --muted: #8a99b8;
+      --accent: #f5b727;
+      --accent-2: #ffcf54;
+      --green: #16c784;
+      --red: #ea3943;
+      --teal: #11a37f;
+    }
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbMt0").strip()
-MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=13"
-ADMIN_IDS = {6165460388}
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
 
-UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().strip('"').rstrip("/")
-UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"')
+    body {
+      margin: 0;
+      padding: clamp(8px, 1.5vh, 14px) clamp(10px, 3vw, 16px);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #111c33 0%, var(--bg) 58%);
+      color: var(--text);
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+    }
 
-REDIS_USERS_KEY = "aurelia:activated_users"
-REDIS_CODES_KEY = "aurelia:unused_codes"
-USERS_FILE = "activated_users.json"
+    .app {
+      width: 100%;
+      max-width: 520px;
+      margin: 0 auto;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: clamp(6px, 1.1vh, 11px);
+    }
 
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
 
-def _redis_enabled() -> bool:
-    return bool(UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN)
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
 
+    .logo {
+      width: clamp(32px, 4.4vh, 38px);
+      height: clamp(32px, 4.4vh, 38px);
+      flex-shrink: 0;
+      border-radius: 11px;
+      background: linear-gradient(135deg, #2b2109, #151b2b);
+      border: 1px solid rgba(245, 183, 39, 0.35);
+      display: grid;
+      place-items: center;
+      font-size: clamp(16px, 2.2vh, 19px);
+      color: var(--accent);
+      box-shadow: 0 0 16px rgba(245, 183, 39, 0.15);
+    }
 
-def redis_cmd(*args):
-    if not _redis_enabled():
-        print("[REDIS] disabled: missing URL or TOKEN", flush=True)
-        return None
-    try:
-        with httpx.Client(timeout=8) as client:
-            resp = client.post(
-                UPSTASH_REDIS_REST_URL,
-                headers={"Authorization": f"Bearer {UPSTASH_REDIS_REST_TOKEN}"},
-                json=list(args),
-            )
-            if resp.status_code != 200:
-                print(f"[REDIS] HTTP {resp.status_code} on {args}: {resp.text[:200]}", flush=True)
-                return None
-            data = resp.json()
-            if data.get("error"):
-                print(f"[REDIS] API error on {args}: {data.get('error')}", flush=True)
-                return None
-            return data.get("result")
-    except Exception as e:
-        print(f"[REDIS] exception on {args}: {e}", flush=True)
-        return None
+    .title {
+      font-size: clamp(14px, 2vh, 16.5px);
+      font-weight: 800;
+      letter-spacing: 0.3px;
+      line-height: 1.15;
+    }
 
+    .subtitle {
+      font-size: clamp(10.5px, 1.4vh, 12px);
+      color: var(--muted);
+      line-height: 1.2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
 
-def _load_local_users() -> set[int]:
-    try:
-        with open(USERS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return {int(x) for x in data} if isinstance(data, list) else set()
-    except Exception:
-        return set()
+    .live-badge {
+      background: rgba(22, 199, 132, 0.12);
+      color: var(--green);
+      border: 1px solid rgba(22, 199, 132, 0.3);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: clamp(10.5px, 1.4vh, 11.5px);
+      font-weight: 700;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
 
+    .strategies {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: clamp(6px, 1vh, 8px);
+    }
 
-def _save_local_users(users: set[int]) -> None:
-    try:
-        with open(USERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(list(users), f)
-    except Exception:
-        pass
+    .strat-btn {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: clamp(7px, 1vh, 10px) clamp(9px, 2.2vw, 12px);
+      color: var(--text);
+      text-align: left;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.18s ease, background 0.18s ease, box-shadow 0.18s ease;
+    }
 
+    .strat-btn:active {
+      transform: scale(0.97);
+    }
 
-def load_activated_users() -> set[int]:
-    local_users = _load_local_users()
-    if _redis_enabled():
-        res = redis_cmd("SMEMBERS", REDIS_USERS_KEY)
-        if isinstance(res, list):
-            users = set()
-            for item in res:
-                try:
-                    users.add(int(item))
-                except Exception:
-                    pass
-            if not users and local_users:
-                for uid in local_users:
-                    redis_cmd("SADD", REDIS_USERS_KEY, str(uid))
-                return local_users
-            return users
-    return local_users
+    .strat-btn.active {
+      background: linear-gradient(180deg, rgba(245, 183, 39, 0.14), rgba(14, 22, 38, 0.95));
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px rgba(245, 183, 39, 0.25);
+    }
 
+    .strat-name {
+      font-size: clamp(11px, 1.55vh, 12.5px);
+      font-weight: 800;
+      display: block;
+      line-height: 1.2;
+    }
 
-def add_activated_user(user_id: int) -> None:
-    uid = int(user_id)
-    activated_users.add(uid)
-    _save_local_users(activated_users)
-    if _redis_enabled():
-        redis_cmd("SADD", REDIS_USERS_KEY, str(uid))
+    .strat-sub {
+      font-size: clamp(9.5px, 1.3vh, 10.5px);
+      color: var(--muted);
+      display: block;
+      margin-top: 2px;
+      line-height: 1.15;
+    }
 
+    .scanner-btn {
+      width: 100%;
+      padding: clamp(8px, 1.1vh, 11px) 12px;
+      border-radius: 12px;
+      border: 1px solid rgba(22, 199, 132, 0.3);
+      background: linear-gradient(90deg, rgba(17, 163, 127, 0.22), rgba(22, 199, 132, 0.14));
+      color: #c9fff0;
+      font-weight: 700;
+      font-size: clamp(11.5px, 1.55vh, 13px);
+      cursor: pointer;
+      transition: transform 0.14s ease, filter 0.15s ease;
+    }
 
-def is_user_activated(user_id: int) -> bool:
-    uid = int(user_id)
-    if uid in ADMIN_IDS or uid in activated_users:
-        return True
-    if _redis_enabled():
-        res = redis_cmd("SISMEMBER", REDIS_USERS_KEY, str(uid))
-        if res == 1 or res is True:
-            activated_users.add(uid)
-            _save_local_users(activated_users)
-            return True
-    return False
+    .scanner-btn:active {
+      transform: scale(0.98);
+      filter: brightness(1.1);
+    }
 
+    .pair-row {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: clamp(7px, 0.9vh, 10px) clamp(9px, 2.2vw, 12px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
 
-def load_unused_codes() -> set[str]:
-    if _redis_enabled():
-        res = redis_cmd("SMEMBERS", REDIS_CODES_KEY)
-        if isinstance(res, list):
-            return {str(c).strip().upper() for c in res if str(c).strip()}
-    return set()
+    select.pair-select {
+      background: var(--card-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: clamp(6px, 0.8vh, 8px) 10px;
+      font-size: clamp(12px, 1.6vh, 13px);
+      font-weight: 700;
+      flex: 1;
+      min-width: 0;
+      outline: none;
+    }
 
+    .price-box {
+      text-align: right;
+      flex-shrink: 0;
+    }
 
-def add_unused_code(code: str) -> None:
-    clean_code = code.strip().upper()
-    unused_codes.add(clean_code)
-    if _redis_enabled():
-        res = redis_cmd("SADD", REDIS_CODES_KEY, clean_code)
-        print(f"[REDIS] SADD {clean_code} -> {res}", flush=True)
+    .price-val {
+      font-size: clamp(13.5px, 1.9vh, 16px);
+      font-weight: 800;
+      line-height: 1.15;
+    }
 
+    .price-delta {
+      font-size: clamp(10px, 1.3vh, 11px);
+      color: var(--muted);
+      line-height: 1.15;
+    }
 
-def consume_unused_code(code: str) -> bool:
-    clean_code = code.strip().upper()
-    if _redis_enabled():
-        removed = redis_cmd("SREM", REDIS_CODES_KEY, clean_code)
-        print(f"[REDIS] SREM {clean_code} -> {removed}", flush=True)
-        unused_codes.discard(clean_code)
-        return removed == 1 or removed is True
-    if clean_code in unused_codes:
-        unused_codes.remove(clean_code)
-        return True
-    return False
+    .chart-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: clamp(7px, 0.9vh, 10px);
+      flex: 1 1 auto;
+      min-height: 118px;
+      max-height: 220px;
+      display: flex;
+      flex-direction: column;
+    }
 
+    .chart-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: clamp(10.5px, 1.4vh, 11.5px);
+      color: var(--muted);
+      margin-bottom: 6px;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
 
-def get_unused_codes_count() -> int:
-    if _redis_enabled():
-        res = redis_cmd("SCARD", REDIS_CODES_KEY)
-        if isinstance(res, int):
-            return res
-    return len(unused_codes)
+    .ema-legend {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: clamp(10px, 1.3vh, 11px);
+      font-weight: 700;
+    }
 
+    .ema9-dot {
+      color: #ffcf54;
+    }
 
-unused_codes = load_unused_codes()
-activated_users = load_activated_users()
+    .ema21-dot {
+      color: #4da3ff;
+    }
 
-candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
-last_prices = {}
+    canvas#chart {
+      width: 100%;
+      height: 100%;
+      min-height: 92px;
+      flex: 1;
+      display: block;
+      border-radius: 10px;
+      background: #080d18;
+    }
 
-TF_TO_EXP = {
-    30: 2,
-    60: 3,
-    120: 5,
-    300: 15,
-}
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: clamp(6px, 1vw, 8px);
+    }
 
-SUBSCRIPTIONS = [
-    {"symbol": "EUR/CAD", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/CAD", "otc": False, "interval": "1m"},
-    {"symbol": "NZD/USD", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/GBP", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/CHF", "otc": False, "interval": "1m"},
-    {"symbol": "AUD/CAD", "otc": False, "interval": "1m"},
-    {"symbol": "AUD/USD", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "CAD/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/AUD", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/AUD", "otc": False, "interval": "1m"},
-    {"symbol": "GBP/CHF", "otc": False, "interval": "1m"},
-    {"symbol": "CHF/JPY", "otc": False, "interval": "1m"},
-    {"symbol": "USD/CHF", "otc": False, "interval": "1m"},
-    {"symbol": "EUR/USD", "otc": True, "interval": "1m"},
-    {"symbol": "GBP/USD", "otc": True, "interval": "1m"},
-    {"symbol": "AUD/USD", "otc": True, "interval": "1m"},
-    {"symbol": "GBP/JPY", "otc": True, "interval": "1m"},
-    {"symbol": "USD/CHF", "otc": True, "interval": "1m"},
-    {"symbol": "BTC", "otc": True, "interval": "1m"},
-    {"symbol": "ETH", "otc": True, "interval": "1m"},
-]
+    .metric-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: clamp(6px, 0.85vh, 9px) clamp(8px, 1.8vw, 10px);
+      min-width: 0;
+    }
 
-sio = socketio.AsyncClient(reconnection=True, reconnection_delay=3)
-_bg_started = False
-_bg_lock = threading.Lock()
+    .metric-label {
+      font-size: clamp(9px, 1.15vh, 10px);
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+      line-height: 1.15;
+    }
 
+    .metric-val {
+      font-size: clamp(13px, 1.8vh, 15.5px);
+      font-weight: 800;
+      margin-top: 2px;
+      line-height: 1.15;
+    }
 
-@sio.event(namespace="/graphic")
-async def connect():
-    for sub in SUBSCRIPTIONS:
-        payload = {
-            "method": "SUBSCRIBE",
-            "symbol": sub["symbol"],
-            "interval": sub["interval"],
-            "otc": sub["otc"],
+    .metric-tag {
+      font-size: clamp(8.5px, 1.1vh, 9.5px);
+      font-weight: 700;
+      margin-top: 3px;
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--muted);
+      line-height: 1.15;
+      max-width: 100%;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tf-title {
+      font-size: clamp(10px, 1.3vh, 11px);
+      color: var(--muted);
+      line-height: 1.25;
+    }
+
+    .tf-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+    }
+
+    .tf-btn {
+      padding: clamp(6px, 0.85vh, 8px) 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: clamp(10.5px, 1.4vh, 11.5px);
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.16s ease, background 0.16s ease, opacity 0.16s ease;
+    }
+
+    .tf-btn:active:not(:disabled) {
+      transform: scale(0.96);
+    }
+
+    .tf-btn.active {
+      border-color: var(--accent);
+      color: var(--accent-2);
+      background: rgba(245, 183, 39, 0.12);
+    }
+
+    .tf-btn:disabled {
+      opacity: 0.38;
+      cursor: not-allowed;
+    }
+
+    @keyframes pulseCheck {
+      0% {
+        transform: scale(0.97);
+        box-shadow: 0 0 0 0 rgba(245, 183, 39, 0.55);
+      }
+      50% {
+        transform: scale(0.985);
+        box-shadow: 0 0 0 8px rgba(245, 183, 39, 0);
+      }
+      100% {
+        transform: scale(0.97);
+        box-shadow: 0 0 0 0 rgba(245, 183, 39, 0);
+      }
+    }
+
+    @keyframes spinIcon {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    .check-btn {
+      width: 100%;
+      padding: clamp(10px, 1.4vh, 14px) 14px;
+      border: none;
+      border-radius: 13px;
+      background: linear-gradient(135deg, var(--accent-2), var(--accent));
+      color: #161004;
+      font-size: clamp(12.5px, 1.7vh, 14px);
+      font-weight: 900;
+      letter-spacing: 0.3px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      box-shadow: 0 6px 18px rgba(245, 183, 39, 0.22);
+      transition: transform 0.12s ease, filter 0.15s ease, box-shadow 0.2s ease, background 0.2s ease, color 0.2s ease;
+    }
+
+    .check-btn.buy-mode {
+      background: linear-gradient(135deg, #28e099, #0fa96e);
+      color: #04170f;
+      box-shadow: 0 8px 24px rgba(22, 199, 132, 0.42);
+    }
+
+    .check-btn.sell-mode {
+      background: linear-gradient(135deg, #ff5c66, #d62833);
+      color: #ffffff;
+      box-shadow: 0 8px 24px rgba(234, 57, 67, 0.45);
+    }
+
+    .check-btn:hover {
+      filter: brightness(1.05);
+    }
+
+    .check-btn:active {
+      transform: scale(0.97);
+      filter: brightness(0.92);
+    }
+
+    .check-btn.loading {
+      animation: pulseCheck 0.9s infinite;
+      filter: brightness(0.96);
+    }
+
+    .check-btn.loading .btn-bolt {
+      display: inline-block;
+      animation: spinIcon 0.8s linear infinite;
+    }
+
+    .status-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: clamp(8px, 1.1vh, 11px) clamp(10px, 2.2vw, 12px);
+      transition: border-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease, background 0.2s ease;
+    }
+
+    .status-card.buy-card {
+      border-color: rgba(22, 199, 132, 0.75);
+      background: linear-gradient(180deg, rgba(22, 199, 132, 0.14), var(--card));
+      box-shadow: 0 0 22px rgba(22, 199, 132, 0.22);
+    }
+
+    .status-card.sell-card {
+      border-color: rgba(234, 57, 67, 0.8);
+      background: linear-gradient(180deg, rgba(234, 57, 67, 0.16), var(--card));
+      box-shadow: 0 0 22px rgba(234, 57, 67, 0.25);
+    }
+
+    .status-card.flash {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+
+    .status-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 800;
+      font-size: clamp(12.5px, 1.65vh, 13.5px);
+    }
+
+    .signal-pill {
+      padding: 5px 13px;
+      border-radius: 999px;
+      font-size: clamp(12px, 1.55vh, 13.5px);
+      font-weight: 900;
+      letter-spacing: 0.5px;
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--muted);
+    }
+
+    .signal-pill.buy {
+      background: #16c784;
+      color: #04170f;
+      box-shadow: 0 0 14px rgba(22, 199, 132, 0.65);
+    }
+
+    .signal-pill.sell {
+      background: #ff4752;
+      color: #ffffff;
+      box-shadow: 0 0 14px rgba(234, 57, 67, 0.7);
+    }
+
+    .status-sub {
+      font-size: clamp(10.5px, 1.35vh, 11.5px);
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .reason-box {
+      margin-top: 7px;
+      background: #090f1c;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: clamp(7px, 0.9vh, 9px) 10px;
+      font-size: clamp(11px, 1.45vh, 12px);
+      line-height: 1.38;
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="header">
+      <div class="brand">
+        <div class="logo">⚡</div>
+        <div>
+          <div class="title">AURELIA AI</div>
+          <div class="subtitle" id="subTitle">Scalp 1M + ADX + SMC</div>
+        </div>
+      </div>
+      <div class="live-badge" id="liveBadge">● LIVE 1М</div>
+    </div>
+
+    <div class="strategies">
+      <button class="strat-btn" data-strategy="trend">
+        <span class="strat-name">📈 ТРЕНД + ADX</span>
+        <span class="strat-sub">Stoch+MACD+BB</span>
+      </button>
+      <button class="strat-btn" data-strategy="extremes">
+        <span class="strat-name">🎯 ВЕРХИ/НИЗЫ</span>
+        <span class="strat-sub">RSI+Stoch+MACD</span>
+      </button>
+      <button class="strat-btn" data-strategy="smc">
+        <span class="strat-name">🏛 SMART MONEY</span>
+        <span class="strat-sub">Sweep / OB / FVG</span>
+      </button>
+      <button class="strat-btn active" data-strategy="scalp">
+        <span class="strat-name">⚡ СКАЛЬП 1М</span>
+        <span class="strat-sub">Только 1М • вход 1м</span>
+      </button>
+    </div>
+
+    <button class="scanner-btn" id="scannerBtn">🔍 Сканер пар • ТФ 1М (вход 1М)</button>
+
+    <div class="pair-row">
+      <select class="pair-select" id="pairSelect">
+        <optgroup label="OTC пары">
+          <option value="EUR/USD-OTC">EUR/USD (OTC)</option>
+          <option value="GBP/USD-OTC">GBP/USD (OTC)</option>
+          <option value="AUD/USD-OTC">AUD/USD (OTC)</option>
+          <option value="GBP/JPY-OTC">GBP/JPY (OTC)</option>
+          <option value="USD/CHF-OTC">USD/CHF (OTC)</option>
+          <option value="BTC-OTC">BTC (OTC)</option>
+          <option value="ETH-OTC">ETH (OTC)</option>
+        </optgroup>
+        <optgroup label="Валютные пары">
+          <option value="EUR/CAD">EUR/CAD</option>
+          <option value="GBP/CAD">GBP/CAD</option>
+          <option value="NZD/USD">NZD/USD</option>
+          <option value="EUR/GBP">EUR/GBP</option>
+          <option value="EUR/CHF">EUR/CHF</option>
+          <option value="AUD/CAD">AUD/CAD</option>
+          <option value="AUD/USD">AUD/USD</option>
+          <option value="GBP/JPY">GBP/JPY</option>
+          <option value="CAD/JPY">CAD/JPY</option>
+          <option value="EUR/JPY">EUR/JPY</option>
+          <option value="GBP/AUD">GBP/AUD</option>
+          <option value="EUR/AUD">EUR/AUD</option>
+          <option value="GBP/CHF">GBP/CHF</option>
+          <option value="CHF/JPY">CHF/JPY</option>
+          <option value="USD/CHF">USD/CHF</option>
+        </optgroup>
+      </select>
+      <div class="price-box">
+        <div class="price-val" id="priceVal">—</div>
+        <div class="price-delta" id="priceDelta">ожидание тика</div>
+      </div>
+    </div>
+
+    <div class="chart-card">
+      <div class="chart-top">
+        <span id="chartInfo">ТФ 1М • Свечей: 0</span>
+        <div class="ema-legend">
+          <span class="ema9-dot">— EMA9</span>
+          <span class="ema21-dot">— EMA21</span>
+          <span id="expInfo">Вход: 1 мин</span>
+        </div>
+      </div>
+      <canvas id="chart"></canvas>
+    </div>
+
+    <div class="metrics">
+      <div class="metric-box">
+        <div class="metric-label">ADX (14)</div>
+        <div class="metric-val" id="adxVal">0.0</div>
+        <div class="metric-tag" id="adxTag">СЛАБЫЙ / ФЛЭТ</div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-label">STOCH (5)</div>
+        <div class="metric-val" id="stochVal">50%</div>
+        <div class="metric-tag" id="stochTag">НЕЙТРАЛЬНО</div>
+      </div>
+      <div class="metric-box">
+        <div class="metric-label">ВХОД НА</div>
+        <div class="metric-val" id="expVal">1 МИН</div>
+        <div class="metric-tag" id="modeTag">СКАЛЬП 1М</div>
+      </div>
+    </div>
+
+    <div class="tf-title" id="tfTitle">Таймфрейм анализа и время отработки (для СКАЛЬП 1М фиксирован 1М):</div>
+    <div class="tf-row">
+      <button class="tf-btn" data-tf="30" disabled>30 СЕК 2М</button>
+      <button class="tf-btn active" data-tf="60">1М 1М</button>
+      <button class="tf-btn" data-tf="120" disabled>2М 5М</button>
+      <button class="tf-btn" data-tf="300" disabled>5М 15М</button>
+    </div>
+
+    <button class="check-btn" id="checkBtn">
+      <span class="btn-bolt">⚡</span>
+      <span id="checkBtnText">ПРОВЕРИТЬ ВХОД НА 1 МИН</span>
+    </button>
+
+    <div class="status-card" id="statusCard">
+      <div class="status-head">
+        <span id="statusTitle">СКАЛЬП ТФ 1М</span>
+        <span class="signal-pill" id="signalPill">WAIT</span>
+      </div>
+      <div class="status-sub" id="statusSub">Нажмите кнопку проверки входа</div>
+      <div class="reason-box" id="reasonBox">Ожидание данных с сервера...</div>
+    </div>
+  </div>
+
+  <script>
+    const API_BASE = "https://binodex-api.onrender.com";
+    let currentStrategy = "scalp";
+    let currentTf = 60;
+    let currentSymbol = document.getElementById("pairSelect").value;
+    let firstPrice = null;
+
+    if (window.Telegram && window.Telegram.WebApp) {
+      window.Telegram.WebApp.ready();
+      window.Telegram.WebApp.expand();
+    }
+
+    function syncTfButtons() {
+      const isScalp = currentStrategy === "scalp";
+      if (isScalp) {
+        currentTf = 60;
+      }
+      document.querySelectorAll(".tf-btn").forEach((btn) => {
+        const tf = Number(btn.dataset.tf);
+        if (tf === 60) {
+          btn.textContent = isScalp ? "1М 1М" : "1М 3М";
         }
-        await sio.emit("graphic", payload, namespace="/graphic")
-        await asyncio.sleep(0.08)
-
-
-def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
-    bucket_ts = (ts_sec // tf_sec) * tf_sec
-    store = candles_store[tf_sec]
-    if symbol not in store:
-        store[symbol] = []
-
-    candles = store[symbol]
-    if not candles or candles[-1]["time"] < bucket_ts:
-        candles.append({
-            "time": bucket_ts,
-            "open": price,
-            "high": price,
-            "low": price,
-            "close": price,
-        })
-        if len(candles) > 150:
-            candles.pop(0)
-    else:
-        c = candles[-1]
-        c["high"] = max(c["high"], price)
-        c["low"] = min(c["low"], price)
-        c["close"] = price
-
-
-@sio.on("graphic", namespace="/graphic")
-async def on_graphic(data):
-    if not isinstance(data, dict) or "price" not in data:
-        return
-
-    symbol = data["symbol"]
-    price = float(data["price"])
-    ts_sec = int(data["timestamp"] / 1000)
-    last_prices[symbol] = price
-
-    for tf_sec in (30, 60, 120, 300):
-        update_tf_candle(tf_sec, symbol, price, ts_sec)
-
-
-async def _socket_loop():
-    while True:
-        if not sio.connected:
-            try:
-                await sio.connect(
-                    "https://api-coins.binodex.app",
-                    socketio_path="market",
-                    transports=["websocket"],
-                    namespaces=["/graphic"],
-                    headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"},
-                )
-            except Exception:
-                pass
-        await asyncio.sleep(5)
-
-
-async def _ping_loop():
-    while True:
-        await asyncio.sleep(15)
-        if sio.connected:
-            try:
-                await sio.emit("time_ping", namespace="/graphic")
-            except Exception:
-                pass
-
-
-async def _background_runner():
-    await asyncio.gather(_socket_loop(), _ping_loop())
-
-
-def ensure_background_worker():
-    global _bg_started
-    with _bg_lock:
-        if _bg_started:
-            return
-        _bg_started = True
-
-        def _thread_target():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(_background_runner())
-
-        t = threading.Thread(target=_thread_target, daemon=True)
-        t.start()
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    ensure_background_worker()
-    yield
-
-
-app = FastAPI(lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-def generate_one_time_code() -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    part1 = "".join(secrets.choice(alphabet) for _ in range(4))
-    part2 = "".join(secrets.choice(alphabet) for _ in range(4))
-    return f"{part1}-{part2}"
-
-
-async def send_tg_message(chat_id: int, text: str, reply_markup: dict | None = None):
-    if not BOT_TOKEN:
-        return
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    async with httpx.AsyncClient(timeout=10) as client:
-        await client.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
-
-
-async def issue_new_code(chat_id: int):
-    code = generate_one_time_code()
-    add_unused_code(code)
-    free_count = get_unused_codes_count()
-    await send_tg_message(
-        chat_id,
-        f"🔑 Одноразовый код (на 1 человека):\n<code>{code}</code>\n\nСвободных кодов: <b>{free_count}</b>",
-        {"inline_keyboard": [[{"text": "🔑 Выдать ещё код", "callback_data": "gen_code"}]]},
-    )
-
-
-@app.post("/webhook/telegram")
-async def telegram_webhook(request: Request):
-    ensure_background_worker()
-    data = await request.json()
-    msg_preview = data.get("message") or data.get("callback_query") or {}
-    from_id = (msg_preview.get("from") or {}).get("id")
-    txt_preview = msg_preview.get("text") or msg_preview.get("data") or ""
-    print(f"[WEBHOOK] from={from_id} payload={str(txt_preview)[:80]}", flush=True)
-
-    cb = data.get("callback_query") or {}
-    if cb:
-        cb_id = cb.get("id")
-        cb_data = cb.get("data") or ""
-        user_id = (cb.get("from") or {}).get("id")
-        chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
-
-        if cb_id and BOT_TOKEN:
-            async with httpx.AsyncClient(timeout=10) as client:
-                await client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/answerCallbackQuery",
-                    json={"callback_query_id": cb_id},
-                )
-
-        if chat_id and user_id:
-            if cb_data == "gen_code":
-                if user_id in ADMIN_IDS:
-                    await issue_new_code(chat_id)
-                else:
-                    await send_tg_message(chat_id, f"⛔ Кнопка только для админа. Ваш ID: <code>{user_id}</code>")
-            elif cb_data == "enter_code":
-                if is_user_activated(user_id):
-                    await send_tg_message(
-                        chat_id,
-                        "✅ <b>Доступ уже открыт!</b>",
-                        {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]},
-                    )
-                else:
-                    await send_tg_message(
-                        chat_id,
-                        "🔑 <b>Напиши одноразовый код в чат следующим сообщением</b> (например, <code>A9K4-72M1</code>):",
-                    )
-        return {"ok": True}
-
-    msg = data.get("message") or {}
-    user_id = (msg.get("from") or {}).get("id")
-    chat_id = (msg.get("chat") or {}).get("id")
-    text = (msg.get("text") or "").strip()
-
-    if not chat_id or not user_id:
-        return {"ok": True}
-
-    if text.startswith("/newcode"):
-        if user_id in ADMIN_IDS:
-            await issue_new_code(chat_id)
-        else:
-            await send_tg_message(chat_id, f"⛔ Команда только для админа. Ваш ID: <code>{user_id}</code>")
-        return {"ok": True}
-
-    if text.startswith("/start"):
-        if user_id in ADMIN_IDS:
-            await send_tg_message(
-                chat_id,
-                "👑 <b>Панель администратора AURELIA AI</b>\nНажми <b>«🔑 Выдать код»</b> для генерации одноразового ключа на 1 человека:",
-                {
-                    "inline_keyboard": [
-                        [{"text": "🔑 Выдать код", "callback_data": "gen_code"}],
-                        [{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}],
-                    ]
-                },
-            )
-        elif is_user_activated(user_id):
-            await send_tg_message(
-                chat_id,
-                "👋 <b>Доступ к AURELIA AI подтверждён!</b>",
-                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]},
-            )
-        else:
-            await send_tg_message(
-                chat_id,
-                "👋 <b>Добро пожаловать в AURELIA AI!</b>\n\nДоступ только по одноразовому коду. Нажми <b>«🔑 Ввести код»</b> или отправь код сообщением:",
-                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]},
-            )
-        return {"ok": True}
-
-    if not is_user_activated(user_id):
-        code_candidate = text.upper()
-        if consume_unused_code(code_candidate):
-            add_activated_user(user_id)
-            await send_tg_message(
-                chat_id,
-                "✅ <b>Код принят!</b> Доступ открыт для вашего аккаунта.",
-                {"inline_keyboard": [[{"text": "⚡ Открыть AURELIA AI", "web_app": {"url": MINI_APP_URL}}]]},
-            )
-        else:
-            await send_tg_message(
-                chat_id,
-                "❌ <b>Неверный или уже использованный код.</b>\nЗапросите новый код у администратора и отправьте его сюда.",
-                {"inline_keyboard": [[{"text": "🔑 Ввести код", "callback_data": "enter_code"}]]},
-            )
-
-    return {"ok": True}
-
-
-@app.get("/api/check-access")
-async def check_access(user_id: int = 0):
-    ensure_background_worker()
-    return {"allowed": is_user_activated(user_id)}
-
-
-def calc_ema_series(values, period: int):
-    if not values:
-        return []
-    k = 2.0 / (period + 1)
-    series = [float(values[0])]
-    for v in values[1:]:
-        series.append(float(v) * k + series[-1] * (1.0 - k))
-    return series
-
-
-def calc_macd_series(closes, fast: int = 12, slow: int = 26, signal_period: int = 9):
-    if len(closes) < slow + signal_period:
-        n = len(closes)
-        return [0.0] * n, [0.0] * n, [0.0] * n
-
-    ema_fast = calc_ema_series(closes, fast)
-    ema_slow = calc_ema_series(closes, slow)
-    macd_line = [f - s for f, s in zip(ema_fast, ema_slow)]
-    signal_line = calc_ema_series(macd_line, signal_period)
-    hist = [m - sig for m, sig in zip(macd_line, signal_line)]
-    return macd_line, signal_line, hist
-
-
-def calc_ao_series(candles, fast: int = 5, slow: int = 34):
-    medians = [(float(c["high"]) + float(c["low"])) / 2.0 for c in candles]
-    if not medians:
-        return []
-    sma_fast = []
-    sma_slow = []
-    for i in range(len(medians)):
-        f_slice = medians[max(0, i - fast + 1): i + 1]
-        s_slice = medians[max(0, i - slow + 1): i + 1]
-        sma_fast.append(sum(f_slice) / len(f_slice))
-        sma_slow.append(sum(s_slice) / len(s_slice))
-    return [f - s for f, s in zip(sma_fast, sma_slow)]
-
-
-def calc_bb_width(closes_slice):
-    n = len(closes_slice)
-    sma = sum(closes_slice) / n
-    var = sum((x - sma) ** 2 for x in closes_slice) / n
-    return 4.0 * math.sqrt(var)
-
-
-def calc_adx_series(highs, lows, closes, period=14):
-    n = len(closes)
-    if n < period + 2:
-        return [20.0] * n
-    tr_list, plus_dm_list, minus_dm_list = [], [], []
-    for i in range(1, n):
-        up_move = highs[i] - highs[i - 1]
-        down_move = lows[i - 1] - lows[i]
-        plus_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
-        minus_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
-        tr = max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
-        )
-        tr_list.append(tr)
-        plus_dm_list.append(plus_dm)
-        minus_dm_list.append(minus_dm)
-
-    dx_series = []
-    for i in range(period - 1, len(tr_list)):
-        tr_sum = sum(tr_list[i - period + 1 : i + 1])
-        if tr_sum <= 1e-12:
-            dx_series.append(0.0)
-            continue
-        p_di = 100.0 * sum(plus_dm_list[i - period + 1 : i + 1]) / tr_sum
-        m_di = 100.0 * sum(minus_dm_list[i - period + 1 : i + 1]) / tr_sum
-        denom = p_di + m_di
-        dx = 100.0 * abs(p_di - m_di) / denom if denom > 1e-12 else 0.0
-        dx_series.append(dx)
-
-    if not dx_series:
-        return [20.0] * n
-    adx_vals = calc_ema_series(dx_series, period)
-    pad_len = n - len(adx_vals)
-    return [adx_vals[0]] * pad_len + adx_vals
-
-
-def get_tf_label(tf_sec: int) -> str:
-    return {30: "30С", 60: "1М", 120: "2М", 300: "5М"}.get(tf_sec, "1М")
-
-
-def analyze_extremes(candles, tf_sec: int, tf_label: str):
-    exp_min = TF_TO_EXP.get(tf_sec, 1)
-    closes = [c["close"] for c in candles]
-    highs = [c["high"] for c in candles]
-    lows = [c["low"] for c in candles]
-    last_c = candles[-1]
-    price = last_c["close"]
-
-    ema21_now = calc_ema_series(closes, 21)[-1]
-    ema50_now = calc_ema_series(closes, 50 if len(closes) >= 50 else max(2, len(closes)))[-1]
-    adx_now = round(calc_adx_series(highs, lows, closes, 14)[-1], 1)
-
-    gains, losses = [], []
-    for i in range(len(closes) - 7, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    avg_gain = sum(gains) / 7
-    avg_loss = sum(losses) / 7
-    rs = avg_gain / avg_loss if avg_loss != 0 else 100
-    rsi = round(100 - (100 / (1 + rs)), 1)
-
-    low5_now = min(lows[-5:])
-    high5_now = max(highs[-5:])
-    stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
-
-    is_green_candle = last_c["close"] > last_c["open"]
-    is_red_candle = last_c["close"] < last_c["open"]
-    strong_uptrend = (price > ema21_now) and (ema21_now > ema50_now) and (adx_now >= 25.0)
-    strong_downtrend = (price < ema21_now) and (ema21_now < ema50_now) and (adx_now >= 25.0)
-
-    trend_label = "UP" if ema21_now > ema50_now else ("DOWN" if ema21_now < ema50_now else "FLAT")
-    signal = "NEUTRAL"
-    confidence = 0
-    reason = f"ВЕРХИ/НИЗЫ {tf_label}: ждём подтверждение RSI ({rsi}) и свечи с учётом тренда."
-
-    if (rsi <= 32.0 or stoch <= 22.0) and is_green_candle and not strong_downtrend:
-        signal = "BUY"
-        confidence = min(95, int(84 + max(0, 32 - rsi) * 0.4 + (3 if price >= ema21_now else 0)))
-        reason = f"ВЕРХИ/НИЗЫ {tf_label} → Вход {exp_min} мин ВВЕРХ: RSI {rsi}, Stoch {stoch}%, зелёная свеча, нет сильного падения."
-    elif (rsi >= 68.0 or stoch >= 78.0) and is_red_candle and not strong_uptrend:
-        signal = "SELL"
-        confidence = min(95, int(84 + max(0, rsi - 68) * 0.4 + (3 if price <= ema21_now else 0)))
-        reason = f"ВЕРХИ/НИЗЫ {tf_label} → Вход {exp_min} мин ВНИЗ: RSI {rsi}, Stoch {stoch}%, красная свеча, нет сильного роста."
-
-    return {
-        "trend": trend_label,
-        "metric": rsi,
-        "adx": adx_now,
-        "rsi": rsi,
-        "stoch": stoch,
-        "smc_zone": "RSI + ФИЛЬТР ТРЕНДА",
-        "smc_sweep": "ДА" if (strong_uptrend or strong_downtrend) else "НЕТ",
-        "tf_sec": tf_sec,
-        "exp": exp_min,
-        "signal": signal,
-        "confidence": confidence,
-        "reason": reason,
+        btn.disabled = isScalp && tf !== 60;
+        btn.classList.toggle("active", tf === currentTf);
+      });
+      const tfLabel = { 30: "30С", 60: "1М", 120: "2М", 300: "5М" }[currentTf] || "1М";
+      const expMin = isScalp && currentTf === 60 ? 1 : ({ 30: 2, 60: 3, 120: 5, 300: 15 }[currentTf] || 1);
+      document.getElementById("liveBadge").textContent = `● LIVE ${tfLabel}`;
+      document.getElementById("expInfo").textContent = `Вход: ${expMin} мин`;
+      document.getElementById("expVal").textContent = `${expMin} МИН`;
+      document.getElementById("modeTag").textContent = isScalp ? "СКАЛЬП 1М" : currentStrategy.toUpperCase();
+      document.getElementById("checkBtnText").textContent = `ПРОВЕРИТЬ ВХОД НА ${expMin} МИН`;
     }
 
+    document.querySelectorAll(".strat-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".strat-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentStrategy = btn.dataset.strategy;
+        syncTfButtons();
+        fetchMarket(true);
+      });
+    });
 
-def analyze_scalp_1m(candles, tf_sec: int, tf_label: str):
-    exp_min = 1
-    closes = [c["close"] for c in candles]
-    highs = [c["high"] for c in candles]
-    lows = [c["low"] for c in candles]
-    last_c = candles[-1]
-    price = last_c["close"]
+    document.querySelectorAll(".tf-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        currentTf = Number(btn.dataset.tf);
+        syncTfButtons();
+        fetchMarket(true);
+      });
+    });
 
-    adx_now = round(calc_adx_series(highs, lows, closes, 14)[-1], 1)
+    document.getElementById("pairSelect").addEventListener("change", (e) => {
+      currentSymbol = e.target.value;
+      firstPrice = null;
+      fetchMarket(true);
+    });
 
-    gains, losses = [], []
-    for i in range(len(closes) - 7, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    avg_gain = sum(gains) / 7
-    avg_loss = sum(losses) / 7
-    rs = avg_gain / avg_loss if avg_loss != 0 else 100
-    rsi = round(100 - (100 / (1 + rs)), 1)
-
-    low5_now = min(lows[-5:])
-    high5_now = max(highs[-5:])
-    stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
-
-    macd_line, signal_line, _ = calc_macd_series(closes, 12, 26, 9)
-    ao_series = calc_ao_series(candles, 5, 34)
-
-    macd_now = macd_line[-1]
-    macd_prev = macd_line[-2] if len(macd_line) > 1 else macd_now
-    sig_now = signal_line[-1]
-    sig_prev = signal_line[-2] if len(signal_line) > 1 else sig_now
-
-    ao_now = ao_series[-1] if ao_series else 0.0
-    ao_prev = ao_series[-2] if len(ao_series) > 1 else ao_now
-
-    zero_eps = max(abs(price) * 1e-6, 1e-7)
-    macd_not_on_zero = abs(macd_now) > zero_eps
-
-    macd_cross_or_up = (
-        (macd_prev <= sig_prev and macd_now > sig_now)
-        or (macd_prev <= 0 and macd_now > 0)
-        or (macd_now > 0 and macd_now > macd_prev)
-    )
-    macd_cross_or_down = (
-        (macd_prev >= sig_prev and macd_now < sig_now)
-        or (macd_prev >= 0 and macd_now < 0)
-        or (macd_now < 0 and macd_now < macd_prev)
-    )
-
-    ao_rising = ao_now > ao_prev
-    ao_falling = ao_now < ao_prev
-
-    trend_label = "UP" if macd_now > 0 else ("DOWN" if macd_now < 0 else "FLAT")
-    signal = "NEUTRAL"
-    confidence = 0
-    reason = f"СКАЛЬП 1М (проверка 15с): ждём MACD (12,26,9) вне 0 и гистограмму AO в одну сторону."
-
-    if macd_not_on_zero and macd_now > 0 and macd_cross_or_up and ao_rising:
-        signal = "BUY"
-        confidence = min(95, int(86 + min(abs(ao_now - ao_prev) * 100000, 6) + (3 if macd_now > sig_now else 0)))
-        reason = f"СКАЛЬП 1М → Вход {exp_min} мин ВВЕРХ: MACD выше 0 с импульсом вверх, гистограмма AO растёт."
-    elif macd_not_on_zero and macd_now < 0 and macd_cross_or_down and ao_falling:
-        signal = "SELL"
-        confidence = min(95, int(86 + min(abs(ao_prev - ao_now) * 100000, 6) + (3 if macd_now < sig_now else 0)))
-        reason = f"СКАЛЬП 1М → Вход {exp_min} мин ВНИЗ: MACD ниже 0 с импульсом вниз, гистограмма AO падает."
-
-    return {
-        "trend": trend_label,
-        "metric": round(macd_now, 6),
-        "adx": adx_now,
-        "rsi": rsi,
-        "stoch": stoch,
-        "smc_zone": "MACD(12,26,9) + AO",
-        "smc_sweep": "ДА" if (macd_cross_or_up or macd_cross_or_down) else "НЕТ",
-        "tf_sec": tf_sec,
-        "exp": exp_min,
-        "signal": signal,
-        "confidence": confidence,
-        "reason": reason,
+    function calcEmaJs(values, period) {
+      if (!values || !values.length) return [];
+      const k = 2 / (period + 1);
+      const out = [values[0]];
+      for (let i = 1; i < values.length; i++) {
+        out.push(values[i] * k + out[i - 1] * (1 - k));
+      }
+      return out;
     }
 
+    function drawCandles(candles) {
+      const canvas = document.getElementById("chart");
+      const ctx = canvas.getContext("2d");
+      const dpr = window.devicePixelRatio || 1;
+      const rectW = canvas.clientWidth || 440;
+      const rectH = canvas.clientHeight || 136;
+      if (canvas.width !== Math.round(rectW * dpr) || canvas.height !== Math.round(rectH * dpr)) {
+        canvas.width = Math.round(rectW * dpr);
+        canvas.height = Math.round(rectH * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-def analyze_smart_money(candles, tf_sec: int, tf_label: str):
-    exp_min = TF_TO_EXP.get(tf_sec, 2)
-    c_prev2, c_prev1, c_now = candles[-3], candles[-2], candles[-1]
-    price = c_now["close"]
+      const w = rectW;
+      const h = rectH;
+      ctx.clearRect(0, 0, w, h);
 
-    lookback = candles[-16:-1]
-    swing_high = max(c["high"] for c in lookback)
-    swing_low = min(c["low"] for c in lookback)
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.04)";
+      ctx.lineWidth = 1;
+      for (let i = 1; i <= 3; i++) {
+        const yGrid = (h / 4) * i;
+        ctx.beginPath();
+        ctx.moveTo(0, yGrid);
+        ctx.lineTo(w, yGrid);
+        ctx.stroke();
+      }
 
-    rng_now = max(c_now["high"] - c_now["low"], 1e-9)
-    upper_wick = c_now["high"] - max(c_now["open"], c_now["close"])
-    lower_wick = min(c_now["open"], c_now["close"]) - c_now["low"]
+      if (!candles || candles.length === 0) {
+        ctx.fillStyle = "#8a99b8";
+        ctx.font = "12px sans-serif";
+        ctx.fillText("Ожидание свечей...", 14, h / 2);
+        return;
+      }
 
-    sweep_high = (c_now["high"] > swing_high) and (c_now["close"] < swing_high) and (upper_wick / rng_now >= 0.42)
-    sweep_low = (c_now["low"] < swing_low) and (c_now["close"] > swing_low) and (lower_wick / rng_now >= 0.42)
+      const allCloses = candles.map((c) => c.close);
+      const ema9All = calcEmaJs(allCloses, 9);
+      const ema21All = calcEmaJs(allCloses, 21);
 
-    bullish_fvg = c_prev2["high"] < c_now["low"]
-    bearish_fvg = c_prev2["low"] > c_now["high"]
+      const maxSlots = 32;
+      const visibleCount = Math.min(maxSlots, candles.length);
+      const startIdx = candles.length - visibleCount;
+      const slice = candles.slice(startIdx);
+      const ema9Slice = ema9All.slice(startIdx);
+      const ema21Slice = ema21All.slice(startIdx);
 
-    bull_ob_hit = False
-    bear_ob_hit = False
-    for i in range(len(candles) - 12, len(candles) - 2):
-        ob_c = candles[i]
-        imp_c = candles[i + 1]
-        imp_body = abs(imp_c["close"] - imp_c["open"])
-        ob_body = max(abs(ob_c["close"] - ob_c["open"]), 1e-9)
-        if (ob_c["close"] < ob_c["open"]) and (imp_c["close"] > imp_c["open"]) and (imp_body > ob_body * 1.5):
-            if ob_c["low"] <= price <= ob_c["high"] and c_now["close"] > c_now["open"]:
-                bull_ob_hit = True
-        if (ob_c["close"] > ob_c["open"]) and (imp_c["close"] < imp_c["open"]) and (imp_body > ob_body * 1.5):
-            if ob_c["low"] <= price <= ob_c["high"] and c_now["close"] < c_now["open"]:
-                bear_ob_hit = True
+      const minL = Math.min(...slice.map((c) => c.low), ...ema9Slice, ...ema21Slice);
+      const maxH = Math.max(...slice.map((c) => c.high), ...ema9Slice, ...ema21Slice);
+      const rawSpan = Math.max(maxH - minL, 1e-6);
+      const minPadded = minL - rawSpan * 0.12;
+      const maxPadded = maxH + rawSpan * 0.12;
+      const span = maxPadded - minPadded;
 
-    smc_zone = (
-        "FVG + OB"
-        if (bullish_fvg or bearish_fvg) and (bull_ob_hit or bear_ob_hit)
-        else (
-            "SWEEP"
-            if (sweep_high or sweep_low)
-            else (
-                "ORDER BLOCK"
-                if (bull_ob_hit or bear_ob_hit)
-                else ("FVG GAP" if (bullish_fvg or bearish_fvg) else "ДИАПАЗОН")
-            )
-        )
-    )
+      const rightPad = 54;
+      const leftPad = 8;
+      const topPad = 10;
+      const plotH = h - topPad * 2;
+      const plotW = Math.max(40, w - leftPad - rightPad);
 
-    signal = "NEUTRAL"
-    confidence = 0
-    reason = f"SMC ТФ {tf_label}: ждём снятия ликвидности (Sweep) или реакции от Order Block / FVG."
+      const stepX = plotW / maxSlots;
+      const candleW = Math.max(4, Math.min(8, stepX * 0.62));
 
-    if sweep_low or (bull_ob_hit and bullish_fvg) or (bull_ob_hit and c_now["close"] > c_prev1["high"]):
-        signal = "BUY"
-        confidence = 93 if (sweep_low and bull_ob_hit) else 90
-        pattern = "Liquidity Sweep снизу + откуп" if sweep_low else "тест бычьего Order Block / FVG"
-        reason = f"SMC ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ (CALL): зафиксирован {pattern}."
+      const toX = (idx) => leftPad + idx * stepX + stepX / 2;
+      const toY = (val) => topPad + (1 - (val - minPadded) / span) * plotH;
 
-    elif sweep_high or (bear_ob_hit and bearish_fvg) or (bear_ob_hit and c_now["close"] < c_prev1["low"]):
-        signal = "SELL"
-        confidence = 93 if (sweep_high and bear_ob_hit) else 90
-        pattern = "Liquidity Sweep сверху + сброс" if sweep_high else "тест медвежьего Order Block / FVG"
-        reason = f"SMC ТФ {tf_label} → Вход {exp_min} мин ВНИЗ (PUT): зафиксирован {pattern}."
+      slice.forEach((c, idx) => {
+        const x = toX(idx);
+        const isUp = c.close >= c.open;
+        const color = isUp ? "#16c784" : "#ea3943";
 
-    return {
-        "trend": "UP" if signal == "BUY" else ("DOWN" if signal == "SELL" else "FLAT"),
-        "metric": 0.0,
-        "adx": 0.0,
-        "rsi": 50.0,
-        "stoch": 50.0,
-        "smc_zone": smc_zone,
-        "smc_sweep": "ДА" if (sweep_high or sweep_low) else "НЕТ",
-        "tf_sec": tf_sec,
-        "exp": exp_min,
-        "signal": signal,
-        "confidence": confidence,
-        "reason": reason,
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(x, toY(c.high));
+        ctx.lineTo(x, toY(c.low));
+        ctx.stroke();
+
+        const yOpen = toY(c.open);
+        const yClose = toY(c.close);
+        const top = Math.min(yOpen, yClose);
+        const height = Math.max(2, Math.abs(yClose - yOpen));
+
+        ctx.fillStyle = color;
+        ctx.fillRect(x - candleW / 2, top, candleW, height);
+      });
+
+      if (ema9Slice.length > 1) {
+        ctx.strokeStyle = "#ffcf54";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ema9Slice.forEach((val, idx) => {
+          const x = toX(idx);
+          const y = toY(val);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
+
+      if (ema21Slice.length > 1) {
+        ctx.strokeStyle = "#4da3ff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ema21Slice.forEach((val, idx) => {
+          const x = toX(idx);
+          const y = toY(val);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
+
+      const lastClose = slice[slice.length - 1].close;
+      const yLast = toY(lastClose);
+      ctx.strokeStyle = "rgba(245, 183, 39, 0.35)";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(leftPad, yLast);
+      ctx.lineTo(w - rightPad, yLast);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = "#f5b727";
+      ctx.fillRect(w - rightPad + 2, yLast - 8, rightPad - 4, 16);
+      ctx.fillStyle = "#120d02";
+      ctx.font = "bold 9.5px sans-serif";
+      ctx.fillText(Number(lastClose).toFixed(5), w - rightPad + 4, yLast + 3);
     }
 
+    async function fetchMarket(animateButton = false) {
+      const checkBtn = document.getElementById("checkBtn");
+      const btnText = document.getElementById("checkBtnText");
+      const statusCard = document.getElementById("statusCard");
+      const expMin = currentStrategy === "scalp" && currentTf === 60 ? 1 : ({ 30: 2, 60: 3, 120: 5, 300: 15 }[currentTf] || 1);
 
-def analyze_strategy(candles, tf_sec: int, strategy: str):
-    exp_min = 1 if strategy == "scalp" else TF_TO_EXP.get(tf_sec, 2)
-    tf_label = get_tf_label(tf_sec)
+      if (animateButton) {
+        checkBtn.classList.add("loading");
+        btnText.textContent = "ПРОВЕРЯЮ СИГНАЛ...";
+      }
 
-    if len(candles) < 26:
-        return {
-            "trend": "WAIT",
-            "metric": 0.0,
-            "adx": 0.0,
-            "rsi": 50.0,
-            "stoch": 50.0,
-            "smc_zone": "СБОР",
-            "smc_sweep": "—",
-            "tf_sec": tf_sec,
-            "exp": exp_min,
-            "signal": "WAIT",
-            "confidence": 0,
-            "reason": f"ТФ {tf_label}: накопление свечей ({len(candles)}/26) для точного расчёта.",
+      try {
+        const url = `${API_BASE}/api/market?symbol=${encodeURIComponent(currentSymbol)}&tf=${currentTf}&strategy=${encodeURIComponent(currentStrategy)}`;
+        const res = await fetch(url);
+        const data = await res.json();
+
+        const price = data.price;
+        if (price !== null && price !== undefined) {
+          if (firstPrice === null) firstPrice = price;
+          const pct = firstPrice ? (((price - firstPrice) / firstPrice) * 100).toFixed(2) : "0.00";
+          document.getElementById("priceVal").textContent = Number(price).toFixed(5);
+          document.getElementById("priceDelta").textContent = `${pct >= 0 ? "+" : ""}${pct}%`;
+        } else {
+          document.getElementById("priceVal").textContent = "—";
+          document.getElementById("priceDelta").textContent = "нет тиков";
         }
 
-    if strategy == "scalp":
-        return analyze_scalp_1m(candles, tf_sec, tf_label)
+        const candles = data.candles || [];
+        const tfLabel = { 30: "30С", 60: "1М", 120: "2М", 300: "5М" }[currentTf] || "1М";
+        document.getElementById("chartInfo").textContent = `ТФ ${tfLabel} • Свечей: ${candles.length}`;
+        drawCandles(candles);
 
-    if strategy == "smc":
-        return analyze_smart_money(candles, tf_sec, tf_label)
+        const ind = data.indicators || {};
+        const adx = ind.adx ?? 0;
+        const stoch = ind.stoch ?? 50;
+        const sig = ind.signal || "WAIT";
+        const realExp = (currentStrategy === "scalp" && currentTf === 60) ? 1 : (ind.exp || expMin);
 
-    if strategy == "extremes":
-        return analyze_extremes(candles, tf_sec, tf_label)
+        document.getElementById("adxVal").textContent = Number(adx).toFixed(1);
+        document.getElementById("adxTag").textContent = adx >= 18 ? "ИМПУЛЬС" : "СЛАБЫЙ / ФЛЭТ";
+        document.getElementById("stochVal").textContent = `${Math.round(stoch)}%`;
+        document.getElementById("stochTag").textContent = stoch >= 60 ? "ВЕРХ" : (stoch <= 40 ? "НИЗ" : "ЗОНА");
+        document.getElementById("expVal").textContent = `${realExp} МИН`;
+        document.getElementById("expInfo").textContent = `Вход: ${realExp} мин`;
 
-    closes = [c["close"] for c in candles]
-    highs = [c["high"] for c in candles]
-    lows = [c["low"] for c in candles]
-    last_c = candles[-1]
-    prev_c = candles[-2]
-    price = last_c["close"]
+        const pill = document.getElementById("signalPill");
+        pill.textContent = sig === "BUY" ? "▲ BUY" : (sig === "SELL" ? "▼ SELL" : sig);
+        pill.className = "signal-pill" + (sig === "BUY" ? " buy" : sig === "SELL" ? " sell" : "");
 
-    ema9_list = calc_ema_series(closes, 9)
-    ema21_list = calc_ema_series(closes, 21)
-    ema9_now, ema21_now = ema9_list[-1], ema21_list[-1]
+        statusCard.classList.remove("buy-card", "sell-card");
+        checkBtn.classList.remove("buy-mode", "sell-mode");
+        if (sig === "BUY") {
+          statusCard.classList.add("buy-card");
+          checkBtn.classList.add("buy-mode");
+        } else if (sig === "SELL") {
+          statusCard.classList.add("sell-card");
+          checkBtn.classList.add("sell-mode");
+        }
 
-    ema12_list = calc_ema_series(closes, 12)
-    ema26_list = calc_ema_series(closes, 26)
-    macd_series = [ema12_list[i] - ema26_list[i] for i in range(len(closes))]
-    macd_now = macd_series[-1]
-    macd_prev = macd_series[-2]
+        document.getElementById("statusTitle").textContent =
+          currentStrategy === "scalp" ? `СКАЛЬП ТФ ${tfLabel}` : `${currentStrategy.toUpperCase()} ТФ ${tfLabel}`;
+        document.getElementById("statusSub").textContent = `${currentSymbol} • Уверенность: ${ind.confidence || 0}%`;
+        document.getElementById("reasonBox").textContent = ind.reason || "Ожидание сигнала...";
 
-    adx_series = calc_adx_series(highs, lows, closes, 14)
-    adx_now = round(adx_series[-1], 1)
-    adx_prev = adx_series[-2]
-    adx_rising = (adx_now >= 22.0) and (adx_series[-1] >= adx_prev)
-
-    gains, losses = [], []
-    for i in range(len(closes) - 7, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    avg_gain = sum(gains) / 7
-    avg_loss = sum(losses) / 7
-    rs = avg_gain / avg_loss if avg_loss != 0 else 100
-    rsi = round(100 - (100 / (1 + rs)), 1)
-
-    low5_now = min(lows[-5:])
-    high5_now = max(highs[-5:])
-    stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
-
-    prev_close = closes[-2]
-    low5_prev = min(lows[-6:-1])
-    high5_prev = max(highs[-6:-1])
-    stoch_prev = ((prev_close - low5_prev) / (high5_prev - low5_prev) * 100) if (high5_prev - low5_prev) > 0 else 50.0
-
-    trend_label = "UP" if ema9_now > ema21_now else ("DOWN" if ema9_now < ema21_now else "FLAT")
-    signal = "NEUTRAL"
-    confidence = 0
-    reason = ""
-
-    macd_up_ok = (macd_now > 0) and (macd_now >= macd_prev)
-    macd_down_ok = (macd_now < 0) and (macd_now <= macd_prev)
-
-    stoch_up_ok = (stoch > stoch_prev) and (stoch >= 40)
-    stoch_down_ok = (stoch < stoch_prev) and (stoch <= 60)
-
-    bb_w_now = calc_bb_width(closes[-20:])
-    bb_w_prev = calc_bb_width(closes[-22:-2])
-    bb_expanding = bb_w_now > bb_w_prev * 1.04
-
-    body_now = abs(last_c["close"] - last_c["open"])
-    rng_now = max(last_c["high"] - last_c["low"], 1e-9)
-    clean_candle = (body_now / rng_now) >= 0.45
-
-    if (
-        (ema9_now > ema21_now)
-        and adx_rising
-        and macd_up_ok
-        and stoch_up_ok
-        and bb_expanding
-        and clean_candle
-        and (price > prev_c["high"])
-    ):
-        signal = "BUY"
-        exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
-        confidence = min(96, int(89 + min(exp_pct, 7)))
-        reason = f"ТРЕНД ТФ {tf_label} → Вход {exp_min} мин ВВЕРХ: ADX({adx_now}) растёт, Stoch вверх, MACD>0, BB расширен (+{exp_pct}%)."
-    elif (
-        (ema9_now < ema21_now)
-        and adx_rising
-        and macd_down_ok
-        and stoch_down_ok
-        and bb_expanding
-        and clean_candle
-        and (price < prev_c["low"])
-    ):
-        signal = "SELL"
-        exp_pct = round(((bb_w_now / bb_w_prev) - 1) * 100, 1) if bb_w_prev > 0 else 5.0
-        confidence = min(96, int(89 + min(exp_pct, 7)))
-        reason = f"ТРЕНД ТФ {tf_label} → Вход {exp_min} мин ВНИЗ: ADX({adx_now}) растёт, Stoch вниз, MACD<0, BB расширен (+{exp_pct}%)."
-    else:
-        reason = f"ТФ {tf_label}: фильтр от ложного пробоя (ADX {adx_now}, Stoch {stoch}%, MACD, BB) ждёт чистого импульса."
-
-    return {
-        "trend": trend_label,
-        "metric": round(macd_now * 100000, 2),
-        "adx": adx_now,
-        "rsi": rsi,
-        "stoch": stoch,
-        "smc_zone": "—",
-        "smc_sweep": "—",
-        "tf_sec": tf_sec,
-        "exp": exp_min,
-        "signal": signal,
-        "confidence": confidence,
-        "reason": reason,
+        if (animateButton) {
+          statusCard.classList.add("flash");
+          setTimeout(() => statusCard.classList.remove("flash"), 450);
+        }
+      } catch (err) {
+        document.getElementById("reasonBox").textContent = "Ошибка связи с сервером API.";
+      } finally {
+        checkBtn.classList.remove("loading");
+        btnText.textContent = `ПРОВЕРИТЬ ВХОД НА ${expMin} МИН`;
+      }
     }
 
+    document.getElementById("checkBtn").addEventListener("click", () => {
+      if (window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.HapticFeedback) {
+        window.Telegram.WebApp.HapticFeedback.impactOccurred("medium");
+      }
+      fetchMarket(true);
+    });
 
-@app.get("/")
-async def root():
-    ensure_background_worker()
-    ping_res = redis_cmd("PING") if _redis_enabled() else None
-    return {
-        "status": "online",
-        "connected": sio.connected,
-        "redis_enabled": _redis_enabled(),
-        "redis_ping": ping_res,
-        "symbols": list(last_prices.keys()),
-        "candles_30s": {k: len(v) for k, v in candles_store[30].items()},
-    }
+    document.getElementById("scannerBtn").addEventListener("click", async () => {
+      const btn = document.getElementById("scannerBtn");
+      const prev = btn.textContent;
+      btn.textContent = "⏳ Сканирую пары...";
+      try {
+        const res = await fetch(`${API_BASE}/api/scan?tf=${currentTf}&strategy=${encodeURIComponent(currentStrategy)}`);
+        const data = await res.json();
+        const list = data.signals || [];
+        if (!list.length) {
+          document.getElementById("reasonBox").textContent =
+            `Сканер (${currentStrategy.toUpperCase()}, ТФ 1М): активных входов пока нет.`;
+        } else {
+          document.getElementById("reasonBox").textContent =
+            "Найдены сигналы: " + list.slice(0, 4).map((s) => `${s.symbol} → ${s.signal} (${s.confidence}%)`).join(" | ");
+        }
+      } catch (_) {
+        document.getElementById("reasonBox").textContent = "Ошибка сканера.";
+      } finally {
+        btn.textContent = prev;
+      }
+    });
 
+    window.addEventListener("resize", () => fetchMarket(false));
 
-@app.get("/api/scan")
-async def scan_best(tf: int = 30, strategy: str = "trend"):
-    ensure_background_worker()
-    tf_sec = tf if tf in (30, 60, 120, 300) else 30
-    opportunities = []
-    for sym, candles in candles_store[tf_sec].items():
-        res = analyze_strategy(candles, tf_sec, strategy)
-        if res["signal"] in ("BUY", "SELL"):
-            opportunities.append({
-                "symbol": sym,
-                "price": last_prices.get(sym),
-                "signal": res["signal"],
-                "confidence": res["confidence"],
-                "exp": res["exp"],
-                "reason": res["reason"],
-            })
-    opportunities.sort(key=lambda x: x["confidence"], reverse=True)
-    return {"signals": opportunities}
-
-
-@app.get("/api/market")
-async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 30, strategy: str = "trend"):
-    ensure_background_worker()
-    tf_sec = tf if tf in (30, 60, 120, 300) else 30
-    candles = candles_store[tf_sec].get(symbol, [])
-    indicators = analyze_strategy(candles, tf_sec, strategy)
-    return {
-        "symbol": symbol,
-        "tf": tf_sec,
-        "exp": indicators["exp"],
-        "price": last_prices.get(symbol),
-        "candles": candles,
-        "indicators": indicators,
-    }
-
-
-if __name__ == "__main__":
-    ensure_background_worker()
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    syncTfButtons();
+    fetchMarket(false);
+    setInterval(() => fetchMarket(false), 15000);
+  </script>
+</body>
+</html>
