@@ -618,22 +618,23 @@ def analyze_scalp_ema(candles, tf_sec: int, tf_label: str):
     confidence = 0
     reason = f"EMA 9 / EMA 21 ({tf_label}): ждём возврат к EMA9/EMA21, направление обеих линий и свечу подтверждения."
 
+    # Инвертированный вход в противоположную сторону по тому же сетапу EMA 9 / EMA 21
     if (ema9_now > ema21_now) and ema9_up and ema21_up and pullback_to_ema and bull_candle:
-        signal = "BUY"
-        zone_txt = "EMA9/EMA21" if (touch_ema9 and touch_ema21) else ("EMA9" if touch_ema9 else "EMA21")
-        confidence = min(
-            95,
-            int(86 + (4 if touch_ema9 and touch_ema21 else 2) + min(abs(price - ema9_now) / max(price, 1e-9) * 1000, 5)),
-        )
-        reason = f"EMA 9 / EMA 21 ({tf_label}) → CALL {exp_min} мин ВВЕРХ: EMA9 > EMA21, обе вверх, откат к {zone_txt} + бычья свеча."
-    elif (ema9_now < ema21_now) and ema9_down and ema21_down and pullback_to_ema and bear_candle:
         signal = "SELL"
         zone_txt = "EMA9/EMA21" if (touch_ema9 and touch_ema21) else ("EMA9" if touch_ema9 else "EMA21")
         confidence = min(
             95,
             int(86 + (4 if touch_ema9 and touch_ema21 else 2) + min(abs(price - ema9_now) / max(price, 1e-9) * 1000, 5)),
         )
-        reason = f"EMA 9 / EMA 21 ({tf_label}) → PUT {exp_min} мин ВНИЗ: EMA9 < EMA21, обе вниз, откат к {zone_txt} + медвежья свеча."
+        reason = f"EMA 9 / EMA 21 ({tf_label}) → PUT {exp_min} мин ВНИЗ (разворот): EMA9 > EMA21, обе вверх, откат к {zone_txt} + бычья свеча."
+    elif (ema9_now < ema21_now) and ema9_down and ema21_down and pullback_to_ema and bear_candle:
+        signal = "BUY"
+        zone_txt = "EMA9/EMA21" if (touch_ema9 and touch_ema21) else ("EMA9" if touch_ema9 else "EMA21")
+        confidence = min(
+            95,
+            int(86 + (4 if touch_ema9 and touch_ema21 else 2) + min(abs(price - ema9_now) / max(price, 1e-9) * 1000, 5)),
+        )
+        reason = f"EMA 9 / EMA 21 ({tf_label}) → CALL {exp_min} мин ВВЕРХ (разворот): EMA9 < EMA21, обе вниз, откат к {zone_txt} + медвежья свеча."
 
     dist_pct = abs(price - ema9_now) / max(ema9_now, 1e-9) * 100
 
