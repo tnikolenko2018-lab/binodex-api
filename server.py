@@ -449,6 +449,22 @@ def calc_ema_series(values, period: int):
     return series
 
 
+def calc_rsi_at(closes, end_idx: int, period: int = 7) -> float:
+    if end_idx < period:
+        return 50.0
+    gains, losses = [], []
+    for i in range(end_idx - period + 1, end_idx + 1):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 1)
+
+
 def calc_bb_width(closes_slice):
     n = len(closes_slice)
     sma = sum(closes_slice) / n
@@ -499,58 +515,94 @@ def get_tf_label(tf_sec: int) -> str:
 
 
 def analyze_extremes(candles, tf_sec: int, tf_label: str):
+    """
+    Вариант 1: Жёсткий разворот по ЗАКРЫТИЮ свечи (выход из зоны RSI + пин-бар или поглощение).
+    candles[-1] — текущая незакрытая свеча,
+    candles[-2] — только что закрывшаяся свеча (сигнальная),
+    candles[-3] — предыдущая закрытая свеча (вход в зону перекупленности/перепроданности).
+    """
     exp_min = TF_TO_EXP.get(tf_sec, 3)
     closes = [c["close"] for c in candles]
     highs = [c["high"] for c in candles]
     lows = [c["low"] for c in candles]
-    last_c = candles[-1]
-    price = last_c["close"]
 
-    ema21_now = calc_ema_series(closes, 21)[-1]
-    ema50_now = calc_ema_series(closes, 50 if len(closes) >= 50 else max(2, len(closes)))[-1]
-    adx_now = round(calc_adx_series(highs, lows, closes, 14)[-1], 1)
+    closed_c = candles[-2]
+    prev_closed_c = candles[-3]
 
-    gains, losses = [], []
-    for i in range(len(closes) - 7, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    avg_gain = sum(gains) / 7
-    avg_loss = sum(losses) / 7
-    rs = avg_gain / avg_loss if avg_loss != 0 else 100
-    rsi = round(100 - (100 / (1 + rs)), 1)
+    ema21_closed = calc_ema_series(closes[:-1], 21)[-1]
+    adx_now = round(calc_adx_series(highs[:-1], lows[:-1], closes[:-1], 14)[-1], 1)
 
-    low5_now = min(lows[-5:])
-    high5_now = max(highs[-5:])
-    stoch = round(((price - low5_now) / (high5_now - low5_now) * 100) if (high5_now - low5_now) > 0 else 50.0, 1)
+    rsi_closed = calc_rsi_at(closes, len(closes) - 2, 7)
+    rsi_prev = calc_rsi_at(closes, len(closes) - 3, 7)
 
-    is_green_candle = last_c["close"] > last_c["open"]
-    is_red_candle = last_c["close"] < last_c["open"]
-    strong_uptrend = (price > ema21_now) and (ema21_now > ema50_now) and (adx_now >= 25.0)
-    strong_downtrend = (price < ema21_now) and (ema21_now < ema50_now) and (adx_now >= 25.0)
+    low5_closed = min(lows[-6:-1])
+    high5_closed = max(highs[-6:-1])
+    stoch = round(
+        ((closed_c["close"] - low5_closed) / (high5_closed - low5_closed) * 100)
+        if (high5_closed - low5_closed) > 0
+        else 50.0,
+        1,
+    )
 
-    trend_label = "UP" if ema21_now > ema50_now else ("DOWN" if ema21_now < ema50_now else "FLAT")
+    rng = max(closed_c["high"] - closed_c["low"], 1e-9)
+    body = abs(closed_c["close"] - closed_c["open"])
+    upper_wick = closed_c["high"] - max(closed_c["open"], closed_c["close"])
+    lower_wick = min(closed_c["open"], closed_c["close"]) - closed_c["low"]
+
+    prev_body = abs(prev_closed_c["close"] - prev_closed_c["open"])
+
+    # Бычий пин-бар (длинная нижняя тень) или бычье поглощение на закрытой свече
+    bull_pinbar = (lower_wick / rng >= 0.45) and (lower_wick > body * 1.2) and (closed_c["close"] >= closed_c["open"])
+    bull_engulf = (
+        (prev_closed_c["close"] < prev_closed_c["open"])
+        and (closed_c["close"] > closed_c["open"])
+        and (body >= prev_body * 0.95)
+        and (closed_c["close"] >= prev_closed_c["open"])
+    )
+
+    # Медвежий пин-бар (длинная верхняя тень) или медвежье поглощение на закрытой свече
+    bear_pinbar = (upper_wick / rng >= 0.45) and (upper_wick > body * 1.2) and (closed_c["close"] <= closed_c["open"])
+    bear_engulf = (
+        (prev_closed_c["close"] > prev_closed_c["open"])
+        and (closed_c["close"] < closed_c["open"])
+        and (body >= prev_body * 0.95)
+        and (closed_c["close"] <= prev_closed_c["open"])
+    )
+
+    rsi_exit_up = (rsi_prev <= 28.0) and (rsi_closed > 30.0) and (rsi_closed > rsi_prev)
+    rsi_exit_down = (rsi_prev >= 72.0) and (rsi_closed < 70.0) and (rsi_closed < rsi_prev)
+
+    trend_label = "UP" if closed_c["close"] > ema21_closed else ("DOWN" if closed_c["close"] < ema21_closed else "FLAT")
     signal = "NEUTRAL"
     confidence = 0
-    reason = f"ВЕРХИ/НИЗЫ {tf_label}: ждём подтверждение RSI ({rsi}) и свечи с учётом тренда."
+    pattern_name = "НЕТ"
+    reason = f"ВЕРХИ/НИЗЫ {tf_label} (по закрытию): ждём выход RSI ({rsi_prev}→{rsi_closed}) из зоны + пин-бар/поглощение."
 
-    if (rsi <= 32.0 or stoch <= 22.0) and is_green_candle and not strong_downtrend:
+    if rsi_exit_up and (bull_pinbar or bull_engulf):
         signal = "BUY"
-        confidence = min(95, int(84 + max(0, 32 - rsi) * 0.4 + (3 if price >= ema21_now else 0)))
-        reason = f"ВЕРХИ/НИЗЫ {tf_label} → Вход {exp_min} мин ВВЕРХ: RSI {rsi}, Stoch {stoch}%, зелёная свеча, нет сильного падения."
-    elif (rsi >= 68.0 or stoch >= 78.0) and is_red_candle and not strong_uptrend:
+        pattern_name = "ПИН-БАР" if bull_pinbar else "ПОГЛОЩЕНИЕ"
+        confidence = min(96, int(88 + min(rsi_closed - rsi_prev, 6) + (2 if (bull_pinbar and bull_engulf) else 0)))
+        reason = (
+            f"ВЕРХИ/НИЗЫ {tf_label} (по закрытию) → CALL {exp_min} мин ВВЕРХ: "
+            f"RSI вышел ({rsi_prev}→{rsi_closed}), подтверждён паттерн {pattern_name}."
+        )
+    elif rsi_exit_down and (bear_pinbar or bear_engulf):
         signal = "SELL"
-        confidence = min(95, int(84 + max(0, rsi - 68) * 0.4 + (3 if price <= ema21_now else 0)))
-        reason = f"ВЕРХИ/НИЗЫ {tf_label} → Вход {exp_min} мин ВНИЗ: RSI {rsi}, Stoch {stoch}%, красная свеча, нет сильного роста."
+        pattern_name = "ПИН-БАР" if bear_pinbar else "ПОГЛОЩЕНИЕ"
+        confidence = min(96, int(88 + min(rsi_prev - rsi_closed, 6) + (2 if (bear_pinbar and bear_engulf) else 0)))
+        reason = (
+            f"ВЕРХИ/НИЗЫ {tf_label} (по закрытию) → PUT {exp_min} мин ВНИЗ: "
+            f"RSI вышел ({rsi_prev}→{rsi_closed}), подтверждён паттерн {pattern_name}."
+        )
 
     return {
         "trend": trend_label,
-        "metric": rsi,
+        "metric": rsi_closed,
         "adx": adx_now,
-        "rsi": rsi,
+        "rsi": rsi_closed,
         "stoch": stoch,
-        "smc_zone": "RSI + ФИЛЬТР ТРЕНДА",
-        "smc_sweep": "ДА" if (strong_uptrend or strong_downtrend) else "НЕТ",
+        "smc_zone": f"RSI ВЫХОД + {pattern_name}",
+        "smc_sweep": "ДА" if (bull_pinbar or bear_pinbar or bull_engulf or bear_engulf) else "НЕТ",
         "tf_sec": tf_sec,
         "exp": exp_min,
         "signal": signal,
@@ -578,15 +630,7 @@ def analyze_scalp_ema(candles, tf_sec: int, tf_label: str):
 
     adx_now = round(calc_adx_series(highs, lows, closes, 14)[-1], 1)
 
-    gains, losses = [], []
-    for i in range(len(closes) - 7, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    avg_gain = sum(gains) / 7
-    avg_loss = sum(losses) / 7
-    rs = avg_gain / avg_loss if avg_loss != 0 else 100
-    rsi = round(100 - (100 / (1 + rs)), 1)
+    rsi = calc_rsi_at(closes, len(closes) - 1, 7)
 
     low5_now = min(lows[-5:])
     high5_now = max(highs[-5:])
@@ -618,7 +662,6 @@ def analyze_scalp_ema(candles, tf_sec: int, tf_label: str):
     confidence = 0
     reason = f"EMA 9 / EMA 21 ({tf_label}): ждём возврат к EMA9/EMA21, направление обеих линий и свечу подтверждения."
 
-    # Инвертированный вход в противоположную сторону по тому же сетапу EMA 9 / EMA 21
     if (ema9_now > ema21_now) and ema9_up and ema21_up and pullback_to_ema and bull_candle:
         signal = "SELL"
         zone_txt = "EMA9/EMA21" if (touch_ema9 and touch_ema21) else ("EMA9" if touch_ema9 else "EMA21")
@@ -784,15 +827,7 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
     adx_prev = adx_series[-2]
     adx_rising = (adx_now >= 22.0) and (adx_series[-1] >= adx_prev)
 
-    gains, losses = [], []
-    for i in range(len(closes) - 7, len(closes)):
-        diff = closes[i] - closes[i - 1]
-        gains.append(max(diff, 0))
-        losses.append(max(-diff, 0))
-    avg_gain = sum(gains) / 7
-    avg_loss = sum(losses) / 7
-    rs = avg_gain / avg_loss if avg_loss != 0 else 100
-    rsi = round(100 - (100 / (1 + rs)), 1)
+    rsi = calc_rsi_at(closes, len(closes) - 1, 7)
 
     low5_now = min(lows[-5:])
     high5_now = max(highs[-5:])
