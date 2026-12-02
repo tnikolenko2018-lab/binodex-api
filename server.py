@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbMt0").strip()
-MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=13"
+MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=14"
 ADMIN_IDS = {6165460388}
 
 UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().strip('"').rstrip("/")
@@ -515,12 +515,6 @@ def get_tf_label(tf_sec: int) -> str:
 
 
 def analyze_extremes(candles, tf_sec: int, tf_label: str):
-    """
-    Вариант 1: Жёсткий разворот по ЗАКРЫТИЮ свечи (выход из зоны RSI + пин-бар или поглощение).
-    candles[-1] — текущая незакрытая свеча,
-    candles[-2] — только что закрывшаяся свеча (сигнальная),
-    candles[-3] — предыдущая закрытая свеча (вход в зону перекупленности/перепроданности).
-    """
     exp_min = TF_TO_EXP.get(tf_sec, 3)
     closes = [c["close"] for c in candles]
     highs = [c["high"] for c in candles]
@@ -551,7 +545,6 @@ def analyze_extremes(candles, tf_sec: int, tf_label: str):
 
     prev_body = abs(prev_closed_c["close"] - prev_closed_c["open"])
 
-    # Бычий пин-бар (длинная нижняя тень) или бычье поглощение на закрытой свече
     bull_pinbar = (lower_wick / rng >= 0.45) and (lower_wick > body * 1.2) and (closed_c["close"] >= closed_c["open"])
     bull_engulf = (
         (prev_closed_c["close"] < prev_closed_c["open"])
@@ -560,7 +553,6 @@ def analyze_extremes(candles, tf_sec: int, tf_label: str):
         and (closed_c["close"] >= prev_closed_c["open"])
     )
 
-    # Медвежий пин-бар (длинная верхняя тень) или медвежье поглощение на закрытой свече
     bear_pinbar = (upper_wick / rng >= 0.45) and (upper_wick > body * 1.2) and (closed_c["close"] <= closed_c["open"])
     bear_engulf = (
         (prev_closed_c["close"] > prev_closed_c["open"])
@@ -629,7 +621,6 @@ def analyze_scalp_ema(candles, tf_sec: int, tf_label: str):
     ema21_prev = ema21_series[-2] if len(ema21_series) > 1 else ema21_now
 
     adx_now = round(calc_adx_series(highs, lows, closes, 14)[-1], 1)
-
     rsi = calc_rsi_at(closes, len(closes) - 1, 7)
 
     low5_now = min(lows[-5:])
