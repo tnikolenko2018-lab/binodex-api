@@ -5,6 +5,7 @@ import os
 import secrets
 import string
 import threading
+import time
 from contextlib import asynccontextmanager
 import httpx
 import socketio
@@ -30,7 +31,6 @@ def _redis_enabled() -> bool:
 
 def redis_cmd(*args):
     if not _redis_enabled():
-        print("[REDIS] disabled: missing URL or TOKEN", flush=True)
         return None
     try:
         with httpx.Client(timeout=8) as client:
@@ -40,15 +40,12 @@ def redis_cmd(*args):
                 json=list(args),
             )
             if resp.status_code != 200:
-                print(f"[REDIS] HTTP {resp.status_code} on {args}: {resp.text[:200]}", flush=True)
                 return None
             data = resp.json()
             if data.get("error"):
-                print(f"[REDIS] API error on {args}: {data.get('error')}", flush=True)
                 return None
             return data.get("result")
-    except Exception as e:
-        print(f"[REDIS] exception on {args}: {e}", flush=True)
+    except Exception:
         return None
 
 
@@ -121,15 +118,13 @@ def add_unused_code(code: str) -> None:
     clean_code = code.strip().upper()
     unused_codes.add(clean_code)
     if _redis_enabled():
-        res = redis_cmd("SADD", REDIS_CODES_KEY, clean_code)
-        print(f"[REDIS] SADD {clean_code} -> {res}", flush=True)
+        redis_cmd("SADD", REDIS_CODES_KEY, clean_code)
 
 
 def consume_unused_code(code: str) -> bool:
     clean_code = code.strip().upper()
     if _redis_enabled():
         removed = redis_cmd("SREM", REDIS_CODES_KEY, clean_code)
-        print(f"[REDIS] SREM {clean_code} -> {removed}", flush=True)
         unused_codes.discard(clean_code)
         return removed == 1 or removed is True
     if clean_code in unused_codes:
@@ -151,6 +146,7 @@ activated_users = load_activated_users()
 
 candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
 last_prices = {}
+last_tick_monotonic = time.monotonic()
 
 TF_TO_EXP = {
     30: 2,
@@ -191,6 +187,9 @@ _bg_lock = threading.Lock()
 
 @sio.event(namespace="/graphic")
 async def connect():
+    global last_tick_monotonic
+    last_tick_monotonic = time.monotonic()
+    print("[SOCKET] Connected to /graphic, subscribing...", flush=True)
     for sub in SUBSCRIPTIONS:
         payload = {
             "method": "SUBSCRIBE",
@@ -228,9 +227,11 @@ def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
 
 @sio.on("graphic", namespace="/graphic")
 async def on_graphic(data):
+    global last_tick_monotonic
     if not isinstance(data, dict) or "price" not in data:
         return
 
+    last_tick_monotonic = time.monotonic()
     symbol = data["symbol"]
     price = float(data["price"])
     ts_sec = int(data["timestamp"] / 1000)
@@ -241,7 +242,17 @@ async def on_graphic(data):
 
 
 async def _socket_loop():
+    global last_tick_monotonic
     while True:
+        # Watchdog: если сокет якобы подключён, но тиков нет > 45 сек — принудительно переподключаем
+        if sio.connected and (time.monotonic() - last_tick_monotonic > 45):
+            print("[WATCHDOG] No ticks for >45s, forcing socket reconnect...", flush=True)
+            try:
+                await sio.disconnect()
+            except Exception:
+                pass
+            await asyncio.sleep(2)
+
         if not sio.connected:
             try:
                 await sio.connect(
@@ -251,8 +262,9 @@ async def _socket_loop():
                     namespaces=["/graphic"],
                     headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"},
                 )
-            except Exception:
-                pass
+                last_tick_monotonic = time.monotonic()
+            except Exception as e:
+                print(f"[SOCKET] Connect error: {e}", flush=True)
         await asyncio.sleep(5)
 
 
@@ -334,10 +346,6 @@ async def issue_new_code(chat_id: int):
 async def telegram_webhook(request: Request):
     ensure_background_worker()
     data = await request.json()
-    msg_preview = data.get("message") or data.get("callback_query") or {}
-    from_id = (msg_preview.get("from") or {}).get("id")
-    txt_preview = msg_preview.get("text") or msg_preview.get("data") or ""
-    print(f"[WEBHOOK] from={from_id} payload={str(txt_preview)[:80]}", flush=True)
 
     cb = data.get("callback_query") or {}
     if cb:
@@ -897,9 +905,11 @@ def analyze_strategy(candles, tf_sec: int, strategy: str):
 async def root():
     ensure_background_worker()
     ping_res = redis_cmd("PING") if _redis_enabled() else None
+    tick_age = round(time.monotonic() - last_tick_monotonic, 1)
     return {
         "status": "online",
         "connected": sio.connected,
+        "last_tick_age_sec": tick_age,
         "redis_enabled": _redis_enabled(),
         "redis_ping": ping_res,
         "symbols": list(last_prices.keys()),
