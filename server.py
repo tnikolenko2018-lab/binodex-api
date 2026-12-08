@@ -147,6 +147,7 @@ activated_users = load_activated_users()
 candles_store = {30: {}, 60: {}, 120: {}, 300: {}}
 last_prices = {}
 last_tick_monotonic = time.monotonic()
+last_reconnect_monotonic = 0.0
 
 TF_TO_EXP = {
     30: 2,
@@ -180,25 +181,13 @@ SUBSCRIPTIONS = [
     {"symbol": "ETH", "otc": True, "interval": "1m"},
 ]
 
-sio = socketio.AsyncClient(reconnection=True, reconnection_delay=3)
+sio: socketio.AsyncClient | None = None
 _bg_started = False
 _bg_lock = threading.Lock()
 
 
-@sio.event(namespace="/graphic")
-async def connect():
-    global last_tick_monotonic
-    last_tick_monotonic = time.monotonic()
-    print("[SOCKET] Connected to /graphic, subscribing...", flush=True)
-    for sub in SUBSCRIPTIONS:
-        payload = {
-            "method": "SUBSCRIBE",
-            "symbol": sub["symbol"],
-            "interval": sub["interval"],
-            "otc": sub["otc"],
-        }
-        await sio.emit("graphic", payload, namespace="/graphic")
-        await asyncio.sleep(0.08)
+def _is_socket_connected() -> bool:
+    return sio is not None and bool(sio.connected)
 
 
 def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
@@ -225,55 +214,109 @@ def update_tf_candle(tf_sec: int, symbol: str, price: float, ts_sec: int):
         c["close"] = price
 
 
-@sio.on("graphic", namespace="/graphic")
-async def on_graphic(data):
-    global last_tick_monotonic
-    if not isinstance(data, dict) or "price" not in data:
+def _build_socket_client() -> socketio.AsyncClient:
+    client = socketio.AsyncClient(
+        reconnection=False,
+        logger=False,
+        engineio_logger=False,
+    )
+
+    @client.event(namespace="/graphic")
+    async def connect():
+        global last_tick_monotonic
+        last_tick_monotonic = time.monotonic()
+        print("[SOCKET] Connected to /graphic, subscribing...", flush=True)
+        for sub in SUBSCRIPTIONS:
+            payload = {
+                "method": "SUBSCRIBE",
+                "symbol": sub["symbol"],
+                "interval": sub["interval"],
+                "otc": sub["otc"],
+            }
+            try:
+                await client.emit("graphic", payload, namespace="/graphic")
+            except Exception as e:
+                print(f"[SOCKET] Subscribe error ({sub['symbol']}): {e}", flush=True)
+            await asyncio.sleep(0.08)
+
+    @client.event(namespace="/graphic")
+    async def disconnect():
+        print("[SOCKET] Disconnected from /graphic", flush=True)
+
+    @client.on("graphic", namespace="/graphic")
+    async def on_graphic(data):
+        global last_tick_monotonic
+        if not isinstance(data, dict) or "price" not in data:
+            return
+
+        last_tick_monotonic = time.monotonic()
+        symbol = data["symbol"]
+        price = float(data["price"])
+        ts_sec = int(data["timestamp"] / 1000)
+        last_prices[symbol] = price
+
+        for tf_sec in (30, 60, 120, 300):
+            update_tf_candle(tf_sec, symbol, price, ts_sec)
+
+    return client
+
+
+async def _reset_and_connect_socket():
+    global sio, last_reconnect_monotonic
+    now = time.monotonic()
+    if now - last_reconnect_monotonic < 20:
         return
+    last_reconnect_monotonic = now
 
-    last_tick_monotonic = time.monotonic()
-    symbol = data["symbol"]
-    price = float(data["price"])
-    ts_sec = int(data["timestamp"] / 1000)
-    last_prices[symbol] = price
+    old_client = sio
+    sio = None
+    if old_client is not None:
+        try:
+            await old_client.disconnect()
+        except Exception:
+            pass
+        await asyncio.sleep(1.5)
 
-    for tf_sec in (30, 60, 120, 300):
-        update_tf_candle(tf_sec, symbol, price, ts_sec)
+    new_client = _build_socket_client()
+    try:
+        await new_client.connect(
+            "https://api-coins.binodex.app",
+            socketio_path="market",
+            transports=["websocket"],
+            namespaces=["/graphic"],
+            headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"},
+        )
+        sio = new_client
+        last_tick_monotonic = time.monotonic()
+        print("[SOCKET] Fresh connection established", flush=True)
+    except Exception as e:
+        sio = None
+        print(f"[SOCKET] Connect error: {e}", flush=True)
+        try:
+            await new_client.disconnect()
+        except Exception:
+            pass
 
 
 async def _socket_loop():
-    global last_tick_monotonic
     while True:
-        # Watchdog: если сокет якобы подключён, но тиков нет > 45 сек — принудительно переподключаем
-        if sio.connected and (time.monotonic() - last_tick_monotonic > 45):
-            print("[WATCHDOG] No ticks for >45s, forcing socket reconnect...", flush=True)
-            try:
-                await sio.disconnect()
-            except Exception:
-                pass
-            await asyncio.sleep(2)
+        tick_age = time.monotonic() - last_tick_monotonic
+        if _is_socket_connected() and tick_age > 45:
+            print(f"[WATCHDOG] No ticks for {tick_age:.1f}s (>45s), forcing fresh socket reconnect...", flush=True)
+            await _reset_and_connect_socket()
+        elif not _is_socket_connected():
+            await _reset_and_connect_socket()
 
-        if not sio.connected:
-            try:
-                await sio.connect(
-                    "https://api-coins.binodex.app",
-                    socketio_path="market",
-                    transports=["websocket"],
-                    namespaces=["/graphic"],
-                    headers={"Origin": "https://binodex.app", "User-Agent": "Mozilla/5.0"},
-                )
-                last_tick_monotonic = time.monotonic()
-            except Exception as e:
-                print(f"[SOCKET] Connect error: {e}", flush=True)
         await asyncio.sleep(5)
 
 
 async def _ping_loop():
     while True:
         await asyncio.sleep(15)
-        if sio.connected:
+        client = sio
+        if client is not None and client.connected:
             try:
-                await sio.emit("time_ping", namespace="/graphic")
+                await client.emit("time_ping", namespace="/graphic")
             except Exception:
                 pass
 
@@ -908,7 +951,7 @@ async def root():
     tick_age = round(time.monotonic() - last_tick_monotonic, 1)
     return {
         "status": "online",
-        "connected": sio.connected,
+        "connected": _is_socket_connected(),
         "last_tick_age_sec": tick_age,
         "redis_enabled": _redis_enabled(),
         "redis_ping": ping_res,
