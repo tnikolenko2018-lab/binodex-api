@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -6,22 +8,25 @@ import secrets
 import string
 import threading
 import time
+import urllib.parse
 from contextlib import asynccontextmanager
 import httpx
 import socketio
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9211977436:AAENrubpMeFlLjR8gdeEyM5mrMb9B-mbMt0").strip()
-MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=14"
-ADMIN_IDS = {6165460388}
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+MINI_APP_URL = "https://tnikolenko2018-lab.github.io/aurelia-bot/?v=15"
+ADMIN_IDS = {6165460388, 6186314012}
 
 UPSTASH_REDIS_REST_URL = os.getenv("UPSTASH_REDIS_REST_URL", "").strip().strip('"').rstrip("/")
 UPSTASH_REDIS_REST_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"')
 
 REDIS_USERS_KEY = "aurelia:activated_users"
 REDIS_CODES_KEY = "aurelia:unused_codes"
+REDIS_SEEN_USERS_KEY = "aurelia:seen_users"
+REDIS_USER_META_KEY = "aurelia:user_meta"
 USERS_FILE = "activated_users.json"
 
 
@@ -47,6 +52,28 @@ def redis_cmd(*args):
             return data.get("result")
     except Exception:
         return None
+
+
+def record_user_activity(user: dict, source: str, allowed: bool | None = None) -> None:
+    if not isinstance(user, dict) or "id" not in user:
+        return
+    uid = int(user["id"])
+    meta = {
+        "id": uid,
+        "username": user.get("username") or "",
+        "first_name": user.get("first_name") or "",
+        "last_name": user.get("last_name") or "",
+        "source": source,
+        "allowed": allowed,
+        "last_seen": int(time.time()),
+    }
+    print(
+        f"[ACTIVITY] src={source} id={uid} user=@{meta['username']} allowed={allowed}",
+        flush=True,
+    )
+    if _redis_enabled():
+        redis_cmd("SADD", REDIS_SEEN_USERS_KEY, str(uid))
+        redis_cmd("HSET", REDIS_USER_META_KEY, str(uid), json.dumps(meta, ensure_ascii=False))
 
 
 def _load_local_users() -> set[int]:
@@ -141,6 +168,46 @@ def get_unused_codes_count() -> int:
     return len(unused_codes)
 
 
+def verify_telegram_init_data(init_data: str) -> dict | None:
+    if not init_data or not BOT_TOKEN:
+        return None
+    parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+    received_hash = parsed.pop("hash", None)
+    if not received_hash:
+        return None
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    calculated_hash = hmac.new(
+        secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        return None
+
+    user_raw = parsed.get("user")
+    if not user_raw:
+        return None
+    try:
+        user = json.loads(user_raw)
+        return user if isinstance(user, dict) and "id" in user else None
+    except Exception:
+        return None
+
+
+def require_activated_user(x_telegram_init_data: str | None = Header(default=None)) -> int:
+    user = verify_telegram_init_data(x_telegram_init_data or "")
+    if not user:
+        print("[AUTH] rejected: missing or invalid initData", flush=True)
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    user_id = int(user["id"])
+    allowed = is_user_activated(user_id)
+    record_user_activity(user, source="api", allowed=allowed)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="Access denied")
+    return user_id
+
+
 unused_codes = load_unused_codes()
 activated_users = load_activated_users()
 
@@ -157,7 +224,6 @@ TF_TO_EXP = {
 }
 
 SUBSCRIPTIONS = [
-    # Обычные валютные пары (otc: False)
     {"symbol": "EUR/CAD", "otc": False, "interval": "1m"},
     {"symbol": "GBP/CAD", "otc": False, "interval": "1m"},
     {"symbol": "NZD/USD", "otc": False, "interval": "1m"},
@@ -174,8 +240,6 @@ SUBSCRIPTIONS = [
     {"symbol": "CHF/JPY", "otc": False, "interval": "1m"},
     {"symbol": "USD/CHF", "otc": False, "interval": "1m"},
     {"symbol": "EUR/USD", "otc": False, "interval": "1m"},
-
-    # OTC-пары (otc: True)
     {"symbol": "USD/CHF", "otc": True, "interval": "1m"},
     {"symbol": "NZD/USD", "otc": True, "interval": "1m"},
     {"symbol": "EUR/USD", "otc": True, "interval": "1m"},
@@ -397,6 +461,28 @@ async def issue_new_code(chat_id: int):
     )
 
 
+async def send_seen_users_report(chat_id: int):
+    raw_meta = redis_cmd("HGETALL", REDIS_USER_META_KEY) if _redis_enabled() else None
+    entries = []
+    if isinstance(raw_meta, list):
+        for i in range(0, len(raw_meta) - 1, 2):
+            try:
+                meta = json.loads(raw_meta[i + 1])
+                entries.append(meta)
+            except Exception:
+                pass
+    entries.sort(key=lambda x: x.get("last_seen", 0), reverse=True)
+    if not entries:
+        await send_tg_message(chat_id, "Список активности пока пуст.")
+        return
+    lines = [f"👥 <b>Активные аккаунты ({len(entries)}):</b>"]
+    for m in entries[:30]:
+        uname = f"@{m['username']}" if m.get("username") else "без ника"
+        flag = "✅" if m.get("allowed") else "⛔"
+        lines.append(f"{flag} <code>{m.get('id')}</code> • {uname} • {m.get('source')}")
+    await send_tg_message(chat_id, "\n".join(lines))
+
+
 @app.post("/webhook/telegram")
 async def telegram_webhook(request: Request):
     ensure_background_worker()
@@ -406,7 +492,8 @@ async def telegram_webhook(request: Request):
     if cb:
         cb_id = cb.get("id")
         cb_data = cb.get("data") or ""
-        user_id = (cb.get("from") or {}).get("id")
+        user_obj = cb.get("from") or {}
+        user_id = user_obj.get("id")
         chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
 
         if cb_id and BOT_TOKEN:
@@ -417,6 +504,7 @@ async def telegram_webhook(request: Request):
                 )
 
         if chat_id and user_id:
+            record_user_activity(user_obj, source=f"cb:{cb_data}", allowed=is_user_activated(user_id))
             if cb_data == "gen_code":
                 if user_id in ADMIN_IDS:
                     await issue_new_code(chat_id)
@@ -437,11 +525,21 @@ async def telegram_webhook(request: Request):
         return {"ok": True}
 
     msg = data.get("message") or {}
-    user_id = (msg.get("from") or {}).get("id")
+    user_obj = msg.get("from") or {}
+    user_id = user_obj.get("id")
     chat_id = (msg.get("chat") or {}).get("id")
     text = (msg.get("text") or "").strip()
 
     if not chat_id or not user_id:
+        return {"ok": True}
+
+    record_user_activity(user_obj, source="msg", allowed=is_user_activated(user_id))
+
+    if text.startswith("/who"):
+        if user_id in ADMIN_IDS:
+            await send_seen_users_report(chat_id)
+        else:
+            await send_tg_message(chat_id, f"⛔ Команда только для админа. Ваш ID: <code>{user_id}</code>")
         return {"ok": True}
 
     if text.startswith("/newcode"):
@@ -481,6 +579,7 @@ async def telegram_webhook(request: Request):
         code_candidate = text.upper()
         if consume_unused_code(code_candidate):
             add_activated_user(user_id)
+            record_user_activity(user_obj, source="activated", allowed=True)
             await send_tg_message(
                 chat_id,
                 "✅ <b>Код принят!</b> Доступ открыт для вашего аккаунта.",
@@ -497,9 +596,16 @@ async def telegram_webhook(request: Request):
 
 
 @app.get("/api/check-access")
-async def check_access(user_id: int = 0):
+async def check_access(x_telegram_init_data: str | None = Header(default=None)):
     ensure_background_worker()
-    return {"allowed": is_user_activated(user_id)}
+    user = verify_telegram_init_data(x_telegram_init_data or "")
+    if not user:
+        print("[CHECK] rejected: missing or invalid initData", flush=True)
+        return {"allowed": False}
+    uid = int(user["id"])
+    allowed = is_user_activated(uid)
+    record_user_activity(user, source="check-access", allowed=allowed)
+    return {"allowed": allowed}
 
 
 def calc_ema_series(values, period: int):
@@ -967,13 +1073,15 @@ async def root():
         "last_tick_age_sec": tick_age,
         "redis_enabled": _redis_enabled(),
         "redis_ping": ping_res,
-        "symbols": list(last_prices.keys()),
-        "candles_30s": {k: len(v) for k, v in candles_store[30].items()},
     }
 
 
 @app.get("/api/scan")
-async def scan_best(tf: int = 30, strategy: str = "trend"):
+async def scan_best(
+    tf: int = 30,
+    strategy: str = "trend",
+    _uid: int = Depends(require_activated_user),
+):
     ensure_background_worker()
     tf_sec = tf if tf in (30, 60, 120, 300) else 30
     opportunities = []
@@ -993,7 +1101,12 @@ async def scan_best(tf: int = 30, strategy: str = "trend"):
 
 
 @app.get("/api/market")
-async def get_market(symbol: str = "EUR/USD-OTC", tf: int = 30, strategy: str = "trend"):
+async def get_market(
+    symbol: str = "EUR/USD-OTC",
+    tf: int = 30,
+    strategy: str = "trend",
+    _uid: int = Depends(require_activated_user),
+):
     ensure_background_worker()
     tf_sec = tf if tf in (30, 60, 120, 300) else 30
     candles = candles_store[tf_sec].get(symbol, [])
